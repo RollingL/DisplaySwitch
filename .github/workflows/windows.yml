@@ -49,14 +49,17 @@ jobs:
       - name: Check the C runtime is linked statically
         shell: pwsh
         run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { Write-Error 'dumpbin.exe not found'; exit 1 }
           foreach ($exe in 'displayswitch.exe', 'displayswitch-probe.exe') {
-            $bytes = [System.IO.File]::ReadAllBytes("target\release\$exe")
-            $text = [System.Text.Encoding]::ASCII.GetString($bytes)
-            if ($text -match '(?i)vcruntime140|msvcp140|api-ms-win-crt') {
-              Write-Error "$exe still links the C runtime dynamically ($($Matches[0]))"
+            $imports = & $dumpbin /dependents "target\release\$exe" | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
+            "{0} ({1:N0} bytes) imports: {2}" -f $exe, (Get-Item "target\release\$exe").Length, ($imports -join ', ')
+            $dynamicCrt = $imports | Where-Object { $_ -match '(?i)^(vcruntime|msvcp|ucrtbase|api-ms-win-crt)' }
+            if ($dynamicCrt) {
+              Write-Error "$exe links the C runtime dynamically: $($dynamicCrt -join ', ')"
               exit 1
             }
-            "{0}: {1:N0} bytes, static CRT" -f $exe, $bytes.Length
           }
 
       - name: Smoke test the probe
