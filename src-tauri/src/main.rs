@@ -1,6 +1,7 @@
 // No console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod config;
 mod controller;
 mod dry_run;
@@ -60,7 +61,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             settings::get_settings,
             settings::save_settings,
-            settings::set_recording
+            settings::set_recording,
+            settings::set_autostart
         ])
         .setup(|app| {
             // A background utility: no Dock icon, no window at launch.
@@ -78,6 +80,13 @@ fn main() {
                 cache_path.display()
             );
             debug!("config: {config:?} (problem: {config_problem:?})");
+
+            // A portable app gets moved; keep "start at login" pointing here.
+            debug!(
+                "autostart: registered {:?}, repaired: {:?}",
+                autostart::registered(),
+                autostart::repair()
+            );
 
             let (tx, rx) = mpsc::channel();
             let mut problems: Vec<String> = config_problem.into_iter().collect();

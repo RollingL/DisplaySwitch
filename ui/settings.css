@@ -325,3 +325,7 @@ footer {
   border-color: var(--accent);
   font-weight: 600;
 }
+
+.under {
+  margin: 4px 0 0 22px;
+}

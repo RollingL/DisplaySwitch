@@ -152,6 +152,8 @@ pub struct SettingsView {
     displays: Vec<DisplayView>,
     /// Inputs to offer when no display has reported its own.
     common_inputs: Vec<InputEntry>,
+    /// Whether the system will start the app at login, as registered now.
+    autostart: bool,
 }
 
 #[derive(Serialize)]
@@ -252,7 +254,22 @@ pub fn get_settings(settings: State<Settings>, refresh: bool) -> SettingsView {
                 name: input.name,
             })
             .collect(),
+        autostart: crate::autostart::is_enabled(),
     }
+}
+
+/// Turns "start at login" on or off right away, and returns what the system
+/// has registered afterwards.
+#[tauri::command]
+pub fn set_autostart(settings: State<Settings>, enabled: bool) -> Result<bool, String> {
+    let lang = settings.lock().lang;
+    let result = crate::autostart::set_enabled(enabled);
+    debug!(
+        "autostart: set {enabled}: {result:?}; registered {:?}",
+        crate::autostart::registered()
+    );
+    result.map_err(|e| lang.autostart_failed(e))?;
+    Ok(crate::autostart::is_enabled())
 }
 
 /// Checks the input lists given for displays and turns them into config

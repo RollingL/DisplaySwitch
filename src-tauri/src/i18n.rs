@@ -48,6 +48,13 @@ impl Lang {
         self.pick("DisplaySwitch Settings", "DisplaySwitch 设置")
     }
 
+    pub fn autostart_failed(self, error: impl Display) -> String {
+        match self {
+            Lang::En => format!("Could not change start at login: {error}"),
+            Lang::Zh => format!("无法更改开机自动启动：{error}"),
+        }
+    }
+
     pub fn hotkey_empty(self) -> &'static str {
         self.pick("Set a key combination", "请设置快捷键")
     }

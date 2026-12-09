@@ -22,6 +22,9 @@ const TEXT = {
     inputNumber: "Number",
     addInput: "Add Input",
     restore: "Use the Display's Own List",
+    general: "General",
+    autostart: "Start automatically at login",
+    autostartHint: "Takes effect immediately; there is no need to click Save.",
     hotkeys: "Hotkeys",
     intro: "Press a hotkey in any app to switch input.",
     add: "Add Hotkey",
@@ -61,6 +64,9 @@ const TEXT = {
     inputNumber: "编号",
     addInput: "添加输入源",
     restore: "恢复为显示器自报的列表",
+    general: "通用",
+    autostart: "开机时自动启动",
+    autostartHint: "勾选或取消后立即生效，不需要点“保存”。",
     hotkeys: "快捷键",
     intro: "在任何程序里按下快捷键，即可切换输入源。",
     add: "添加快捷键",
@@ -567,6 +573,19 @@ document.getElementById("save").addEventListener("click", async () => {
   }
 });
 
+// Start at login is applied the moment the box is ticked. Afterwards the box
+// shows what the system has actually registered.
+const autostart = document.getElementById("autostart");
+autostart.addEventListener("change", async () => {
+  const wanted = autostart.checked;
+  try {
+    autostart.checked = await invoke("set_autostart", { enabled: wanted });
+  } catch (error) {
+    autostart.checked = !wanted;
+    setStatus(String(error), "bad");
+  }
+});
+
 async function load(quiet = false) {
   try {
     // Only the first load makes the app look at the displays again.
@@ -582,6 +601,7 @@ async function load(quiet = false) {
       view.displays.map((d) => [d.id, { inputs: d.inputs, reported: d.reported, custom: d.custom }]),
     );
     state.commonInputs = view.common_inputs;
+    autostart.checked = view.autostart;
     document.documentElement.lang = view.lang === "zh" ? "zh-Hans" : "en";
     applyText(document);
     render();
