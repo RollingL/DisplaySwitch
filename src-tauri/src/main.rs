@@ -4,21 +4,21 @@
 mod config;
 mod controller;
 mod dry_run;
+mod hotkeys;
 mod i18n;
 mod log;
 mod logged;
+mod settings;
 mod tray;
 
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::sync::Arc;
 
 use ddc_core::{Manager, WorkerConfig};
 use tauri::Manager as _;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use config::Config;
-use controller::{Controller, Debouncer, Event};
+use controller::{Controller, Event};
 use i18n::Lang;
 
 fn ddc_manager() -> Result<Manager, ddc_core::Error> {
@@ -40,51 +40,6 @@ fn ddc_manager() -> Result<Manager, ddc_core::Error> {
     Ok(Manager::new(backend, WorkerConfig::default()))
 }
 
-/// Registers the configured hotkeys. Pressing one only timestamps the press
-/// and passes it to the controller thread; no DDC happens on this thread.
-fn register_hotkeys(app: &tauri::AppHandle, config: &Config, lang: Lang, tx: &Sender<Event>) -> Vec<String> {
-    let debouncer = Arc::new(Mutex::new(Debouncer::new(
-        Duration::from_millis(config.debounce_ms),
-        config.hotkeys.len(),
-    )));
-    let mut problems = Vec::new();
-    for (binding, hotkey) in config.hotkeys.iter().enumerate() {
-        let shortcut: Shortcut = match hotkey.shortcut.parse() {
-            Ok(shortcut) => shortcut,
-            Err(e) => {
-                problems.push(lang.hotkey_invalid(&hotkey.shortcut, e));
-                continue;
-            }
-        };
-        let (tx, debouncer) = (tx.clone(), debouncer.clone());
-        let registered = app
-            .global_shortcut()
-            .on_shortcut(shortcut, move |_app, _shortcut, event| {
-                let at = Instant::now();
-                if event.state != ShortcutState::Pressed {
-                    return;
-                }
-                let accepted = debouncer.lock().unwrap_or_else(|p| p.into_inner()).accept(binding, at);
-                debug!(
-                    "hotkey #{binding} pressed{}",
-                    if accepted { "" } else { " (ignored: debounce)" }
-                );
-                if accepted {
-                    let _ = tx.send(Event::Hotkey { binding, at });
-                }
-            });
-        debug!(
-            "hotkey #{binding} \"{}\": {:?}",
-            hotkey.shortcut,
-            registered.as_ref().map(|_| "registered")
-        );
-        if let Err(e) = registered {
-            problems.push(lang.hotkey_unavailable(&hotkey.shortcut, e));
-        }
-    }
-    problems
-}
-
 fn main() {
     debug!(
         "DisplaySwitch {} starting on {} {}, unix time {}",
@@ -102,6 +57,11 @@ fn main() {
             debug!("second launch ignored: already running");
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            settings::get_settings,
+            settings::save_hotkeys,
+            settings::set_recording
+        ])
         .setup(|app| {
             // A background utility: no Dock icon, no window at launch.
             #[cfg(target_os = "macos")]
@@ -121,7 +81,11 @@ fn main() {
 
             let (tx, rx) = mpsc::channel();
             let mut problems: Vec<String> = config_problem.into_iter().collect();
-            problems.extend(register_hotkeys(&handle, &config, lang, &tx));
+            let (settings, hotkey_problems) =
+                settings::Settings::start(&handle, config.clone(), config_path.clone(), lang, tx.clone());
+            problems.extend(hotkey_problems);
+            let shared_model = settings.model.clone();
+            app.manage(settings);
             let startup_error = (!problems.is_empty()).then(|| problems.join("; "));
 
             tray::create(&handle, lang, tx.clone(), config_path)?;
@@ -135,12 +99,31 @@ fn main() {
                 startup_error,
                 Some(cache_path),
                 tx.clone(),
-                Box::new(tray::TrayUi(handle, lang)),
+                Box::new(tray::TrayUi(handle.clone(), lang, shared_model)),
             );
             std::thread::Builder::new()
                 .name("controller".into())
                 .spawn(move || controller.run(rx))?;
             let _ = tx.send(Event::Refresh);
+
+            // For automated checks: `DISPLAYSWITCH_OPEN_SETTINGS=<seconds>` opens
+            // the settings window at launch and closes it after that long
+            // (0 leaves it open). With `DISPLAYSWITCH_SELF_TEST` the page is also
+            // driven through a pause, a resume and a save.
+            if let Some(value) = std::env::var_os("DISPLAYSWITCH_OPEN_SETTINGS") {
+                let seconds = value.to_str().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                std::thread::spawn(move || {
+                    settings::open(&handle);
+                    if std::env::var_os("DISPLAYSWITCH_SELF_TEST").is_some() {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        settings::self_test(&handle);
+                    }
+                    if seconds > 0 {
+                        std::thread::sleep(std::time::Duration::from_secs(seconds));
+                        settings::close(&handle);
+                    }
+                });
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

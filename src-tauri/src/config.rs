@@ -93,6 +93,13 @@ impl Config {
     }
 }
 
+impl Config {
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        write_file(path, &text)
+    }
+}
+
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -153,6 +160,19 @@ mod tests {
         assert_eq!(config.hotkeys[1].display.as_deref(), Some("DEL-427A-00000001"));
         assert_eq!(config.hotkeys[2].action, Action::Toggle { inputs: vec![] });
         assert_eq!(config.fallback_inputs.unwrap()[0].name, "PC");
+    }
+
+    #[test]
+    fn saved_changes_are_read_back() {
+        let path = temp_dir("save").join("config.json");
+        let mut config = Config::load_or_create(&path, Lang::En).0;
+        config.hotkeys.push(Hotkey {
+            shortcut: "Control+Alt+Shift+K".into(),
+            display: Some("DEL-427A-00000001".into()),
+            action: Action::Switch { input: 27 },
+        });
+        config.save(&path).unwrap();
+        assert_eq!(Config::load_or_create(&path, Lang::En), (config, None));
     }
 
     #[test]

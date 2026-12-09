@@ -45,8 +45,11 @@ jobs:
         run: cargo build --release --locked -p displayswitch -p displayswitch-probe
 
       # The target machine is offline and may not have the Visual C++
-      # runtime, so neither exe may depend on it.
-      - name: Check the C runtime is linked statically
+      # redistributable, so neither exe may need vcruntime140.dll or
+      # msvcp140.dll. The universal CRT (api-ms-win-crt-*) is part of
+      # Windows 10 and 11 and may be imported: tauri-build links it
+      # dynamically on purpose.
+      - name: Check the Visual C++ runtime is linked statically
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -55,9 +58,9 @@ jobs:
           foreach ($exe in 'displayswitch.exe', 'displayswitch-probe.exe') {
             $imports = & $dumpbin /dependents "target\release\$exe" | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
             "{0} ({1:N0} bytes) imports: {2}" -f $exe, (Get-Item "target\release\$exe").Length, ($imports -join ', ')
-            $dynamicCrt = $imports | Where-Object { $_ -match '(?i)^(vcruntime|msvcp|ucrtbase|api-ms-win-crt)' }
+            $dynamicCrt = $imports | Where-Object { $_ -match '(?i)^(vcruntime|msvcp|vccorlib|concrt)' }
             if ($dynamicCrt) {
-              Write-Error "$exe links the C runtime dynamically: $($dynamicCrt -join ', ')"
+              Write-Error "$exe needs the Visual C++ redistributable: $($dynamicCrt -join ', ')"
               exit 1
             }
           }
@@ -84,6 +87,26 @@ jobs:
           if (-not $firstAlive) { Write-Error "the app exited on its own"; exit 1 }
           if (-not $secondExited) { Write-Error "a second instance kept running"; exit 1 }
           if (-not (Select-String -Path app-ci-log.txt -Pattern 'menu:' -Quiet)) { Write-Error "the menu was never built"; exit 1 }
+
+      # Opens the settings window, lets its page load, and closes it again.
+      - name: Smoke test the settings window
+        shell: pwsh
+        run: |
+          $env:DISPLAYSWITCH_LOG = "$PWD\settings-ci-log.txt"
+          $env:DISPLAYSWITCH_OPEN_SETTINGS = '8'
+          $env:DISPLAYSWITCH_SELF_TEST = '1'
+          $app = Start-Process target\release\displayswitch.exe -PassThru
+          Start-Sleep -Seconds 5
+          Get-Process displayswitch, msedgewebview2 -ErrorAction SilentlyContinue | Format-Table Name, Id, WorkingSet64
+          Start-Sleep -Seconds 10
+          Get-Process displayswitch, msedgewebview2 -ErrorAction SilentlyContinue | Format-Table Name, Id, WorkingSet64
+          $alive = -not $app.HasExited
+          Get-Process displayswitch -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (Test-Path settings-ci-log.txt) { Get-Content settings-ci-log.txt -Encoding utf8 }
+          if (-not $alive) { Write-Error "the app exited when its settings window closed"; exit 1 }
+          foreach ($line in 'settings: window opened', 'settings: page loaded', 'hotkeys paused for recording', 'hotkeys resumed', 'settings: saved', 'settings: window closed') {
+            if (-not (Select-String -Path settings-ci-log.txt -SimpleMatch $line -Quiet)) { Write-Error "missing log line: $line"; exit 1 }
+          }
 
       - name: Package
         shell: pwsh

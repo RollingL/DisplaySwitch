@@ -40,6 +40,43 @@ impl Lang {
         self.pick("Open Config File", "打开配置文件")
     }
 
+    pub fn settings(self) -> &'static str {
+        self.pick("Settings…", "设置…")
+    }
+
+    pub fn settings_title(self) -> &'static str {
+        self.pick("DisplaySwitch Settings", "DisplaySwitch 设置")
+    }
+
+    pub fn hotkey_empty(self) -> &'static str {
+        self.pick("Set a key combination", "请设置快捷键")
+    }
+
+    pub fn hotkey_unrecognized(self) -> &'static str {
+        self.pick("This key cannot be used in a hotkey", "这个按键不能用作快捷键")
+    }
+
+    pub fn hotkey_no_modifier(self) -> &'static str {
+        self.pick(
+            "Include at least one modifier key (Ctrl, Alt, Shift…)",
+            "快捷键必须包含至少一个修饰键（Ctrl、Alt、Shift 等）",
+        )
+    }
+
+    pub fn hotkey_duplicate(self, row: usize) -> String {
+        match self {
+            Lang::En => format!("Same key combination as hotkey {row}"),
+            Lang::Zh => format!("与第 {row} 条快捷键重复"),
+        }
+    }
+
+    pub fn toggle_needs_two(self) -> &'static str {
+        self.pick(
+            "Choose at least two inputs to switch between, or none for all of them",
+            "请至少选择两个输入源来回切换，或者一个都不选（表示全部）",
+        )
+    }
+
     pub fn reading_inputs(self) -> &'static str {
         self.pick("Reading inputs…", "正在读取输入源…")
     }

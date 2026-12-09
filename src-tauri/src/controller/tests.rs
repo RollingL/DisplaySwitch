@@ -395,3 +395,30 @@ fn errors_follow_the_chosen_language() {
     let error = controller.model().error.unwrap();
     assert!(error.starts_with("DDC/CI 不可用："), "{error}");
 }
+
+#[test]
+fn edited_hotkeys_take_effect_at_once() {
+    let mut rig = Rig::new(Config::default(), None);
+    rig.send(Event::Refresh);
+    rig.send(Event::SetHotkeys(vec![Hotkey {
+        shortcut: "x".into(),
+        display: None,
+        action: Action::Switch { input: 27 },
+    }]));
+    rig.send(hotkey());
+    assert_eq!(rig.writes(), [(0x60, 27)]);
+
+    // A press for a binding that no longer exists does nothing.
+    rig.send(Event::SetHotkeys(Vec::new()));
+    rig.send(hotkey());
+    assert_eq!(rig.writes(), [(0x60, 27)]);
+}
+
+#[test]
+fn debouncer_can_be_resized() {
+    let mut debouncer = Debouncer::new(Duration::from_millis(300), 1);
+    let t0 = Instant::now();
+    assert!(!debouncer.accept(1, t0));
+    debouncer.resize(2);
+    assert!(debouncer.accept(1, t0));
+}

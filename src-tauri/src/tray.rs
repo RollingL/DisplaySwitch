@@ -7,7 +7,7 @@ use ddc_core::DisplayId;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Wry};
 
 use crate::controller::{Event, MenuModel, Ui};
 use crate::debug;
@@ -16,6 +16,7 @@ use crate::i18n::Lang;
 const TRAY_ID: &str = "main";
 const QUIT_ID: &str = "quit";
 const CONFIG_ID: &str = "config";
+const SETTINGS_ID: &str = "settings";
 const INPUT_PREFIX: &str = "input|";
 
 pub fn create(app: &AppHandle, lang: Lang, tx: Sender<Event>, config_path: PathBuf) -> tauri::Result<()> {
@@ -37,6 +38,8 @@ pub fn create(app: &AppHandle, lang: Lang, tx: Sender<Event>, config_path: PathB
             if id == QUIT_ID {
                 let _ = menu_tx.send(Event::Shutdown);
                 app.exit(0);
+            } else if id == SETTINGS_ID {
+                crate::settings::open_later(app);
             } else if id == CONFIG_ID {
                 open_in_default_app(&config_path);
             } else if let Some((display, input)) = parse_input_id(id) {
@@ -55,10 +58,12 @@ pub fn create(app: &AppHandle, lang: Lang, tx: Sender<Event>, config_path: PathB
 }
 
 /// Shows the controller's model in the tray. Rendering hops to the main thread.
-pub struct TrayUi(pub AppHandle, pub Lang);
+pub struct TrayUi(pub AppHandle, pub Lang, pub std::sync::Arc<std::sync::Mutex<MenuModel>>);
 
 impl Ui for TrayUi {
     fn render(&self, model: &MenuModel) {
+        // Kept for the settings page, which offers these displays and inputs.
+        *self.2.lock().unwrap_or_else(|p| p.into_inner()) = model.clone();
         let (app, lang, model) = (self.0.clone(), self.1, model.clone());
         let _ = self.0.run_on_main_thread(move || {
             if let Err(e) = apply(&app, lang, &model) {
@@ -113,6 +118,7 @@ fn build_menu(app: &AppHandle, lang: Lang, model: Option<&MenuModel>) -> tauri::
             menu.append(&separator()?)?;
         }
     }
+    menu.append(&settings_item(app, lang)?)?;
     menu.append(&MenuItem::with_id(
         app,
         CONFIG_ID,
@@ -122,6 +128,10 @@ fn build_menu(app: &AppHandle, lang: Lang, model: Option<&MenuModel>) -> tauri::
     )?)?;
     menu.append(&MenuItem::with_id(app, QUIT_ID, lang.quit(), true, None::<&str>)?)?;
     Ok(menu)
+}
+
+fn settings_item(app: &AppHandle, lang: Lang) -> tauri::Result<MenuItem<Wry>> {
+    MenuItem::with_id(app, SETTINGS_ID, lang.settings(), true, None::<&str>)
 }
 
 fn input_id(display: &DisplayId, input: u8) -> String {
@@ -143,20 +153,6 @@ fn open_in_default_app(path: &std::path::Path) {
     if let Err(e) = std::process::Command::new(opener).arg(path).spawn() {
         debug!("cannot open {}: {e}", path.display());
     }
-}
-
-/// Placeholder for the settings window: created only when asked for, and
-/// closing it destroys the webview, so it costs nothing while closed.
-#[allow(dead_code)]
-pub fn open_settings(app: &AppHandle) -> tauri::Result<()> {
-    if let Some(window) = app.get_webview_window("settings") {
-        return window.set_focus();
-    }
-    tauri::WebviewWindowBuilder::new(app, "settings", tauri::WebviewUrl::App("index.html".into()))
-        .title("DisplaySwitch")
-        .inner_size(480.0, 360.0)
-        .build()?;
-    Ok(())
 }
 
 #[cfg(test)]

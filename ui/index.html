@@ -3,12 +3,60 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
     <title>DisplaySwitch</title>
+    <link rel="stylesheet" href="settings.css" />
   </head>
   <body>
-    <!-- Settings window placeholder. The window is created on demand, not at launch. -->
     <main>
-      <h1>DisplaySwitch</h1>
+      <header>
+        <h1 data-text="hotkeys"></h1>
+        <p class="hint" data-text="intro"></p>
+      </header>
+
+      <ol id="rows" aria-live="polite"></ol>
+      <p id="empty" class="hint" hidden data-text="empty"></p>
+
+      <footer>
+        <div class="actions">
+          <button type="button" id="add" data-text="add"></button>
+          <button type="button" id="reset" data-text="reset"></button>
+        </div>
+        <div class="actions">
+          <span id="status" role="status"></span>
+          <button type="button" id="save" class="primary" data-text="save"></button>
+        </div>
+      </footer>
     </main>
+
+    <template id="row">
+      <li class="row">
+        <div class="line">
+          <button type="button" class="recorder" aria-live="polite"></button>
+          <select class="action" data-label="action">
+            <option value="toggle" data-text="actionToggle"></option>
+            <option value="switch" data-text="actionSwitch"></option>
+          </select>
+          <button type="button" class="remove" data-text="remove"></button>
+        </div>
+        <div class="line">
+          <label class="field">
+            <span data-text="display"></span>
+            <select class="display"></select>
+          </label>
+          <label class="field target-switch">
+            <span data-text="input"></span>
+            <select class="input"></select>
+          </label>
+          <fieldset class="field target-toggle">
+            <legend data-text="inputs"></legend>
+            <div class="checks"></div>
+          </fieldset>
+        </div>
+        <p class="error" role="alert" hidden></p>
+      </li>
+    </template>
+
+    <script src="settings.js"></script>
   </body>
 </html>

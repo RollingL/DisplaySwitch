@@ -31,6 +31,9 @@ pub enum Event {
         binding: usize,
         at: Instant,
     },
+    /// The hotkey bindings were edited; indexes in later `Hotkey` events
+    /// refer to this list.
+    SetHotkeys(Vec<config::Hotkey>),
     /// An input was chosen from the menu.
     Select {
         display: DisplayId,
@@ -167,6 +170,7 @@ impl Controller {
                 self.flush_capabilities();
                 self.render(false);
             }
+            Event::SetHotkeys(hotkeys) => self.config.hotkeys = hotkeys,
             Event::Hotkey { binding, at } => self.hotkey(binding, at),
             Event::Select { display, input } => self.switch(&display, input, None),
             Event::Started { at } => {
@@ -515,6 +519,11 @@ impl Debouncer {
             window,
             last: vec![None; bindings],
         }
+    }
+
+    /// Starts over for a new list of bindings.
+    pub fn resize(&mut self, bindings: usize) {
+        self.last = vec![None; bindings];
     }
 
     pub fn accept(&mut self, binding: usize, now: Instant) -> bool {
