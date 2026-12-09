@@ -45,6 +45,12 @@ pub trait DdcBackend: Send + Sync + 'static {
     /// Opens the DDC channel of one display. The channel is used from the
     /// thread that opened it and is never shared.
     fn open(&self, id: &DisplayId) -> Result<Box<dyn DdcChannel>, Error>;
+
+    /// Free-form lines describing what the platform reports about its
+    /// displays, for a diagnostic tool to print. Touches nothing.
+    fn diagnostics(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// One display's DDC channel. Every method blocks until the display answers

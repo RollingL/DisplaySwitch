@@ -5,6 +5,8 @@ mod config;
 mod controller;
 mod dry_run;
 mod i18n;
+mod log;
+mod logged;
 mod tray;
 
 use std::sync::mpsc::{self, Sender};
@@ -19,27 +21,19 @@ use config::Config;
 use controller::{Controller, Debouncer, Event};
 use i18n::Lang;
 
-/// Diagnostics on stderr: always in debug builds, and in release builds when
-/// `DISPLAYSWITCH_DEBUG` is set.
-pub fn debug_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| cfg!(debug_assertions) || std::env::var_os("DISPLAYSWITCH_DEBUG").is_some())
-}
-
-#[macro_export]
-macro_rules! debug {
-    ($($arg:tt)*) => {
-        if $crate::debug_enabled() {
-            eprintln!("[displayswitch] {}", format_args!($($arg)*));
-        }
-    };
-}
-
 fn ddc_manager() -> Result<Manager, ddc_core::Error> {
     let backend = ddc_core::default_backend()?;
     let backend = if std::env::var_os("DISPLAYSWITCH_DRY_RUN").is_some() {
         debug!("dry run: input switches are logged, not sent");
         Arc::new(dry_run::DryRun(backend))
+    } else {
+        backend
+    };
+    let backend: Arc<dyn ddc_core::DdcBackend> = if log::enabled() {
+        for note in backend.diagnostics() {
+            debug!("system: {note}");
+        }
+        Arc::new(logged::Logged(backend))
     } else {
         backend
     };
@@ -71,10 +65,19 @@ fn register_hotkeys(app: &tauri::AppHandle, config: &Config, lang: Lang, tx: &Se
                     return;
                 }
                 let accepted = debouncer.lock().unwrap_or_else(|p| p.into_inner()).accept(binding, at);
+                debug!(
+                    "hotkey #{binding} pressed{}",
+                    if accepted { "" } else { " (ignored: debounce)" }
+                );
                 if accepted {
                     let _ = tx.send(Event::Hotkey { binding, at });
                 }
             });
+        debug!(
+            "hotkey #{binding} \"{}\": {:?}",
+            hotkey.shortcut,
+            registered.as_ref().map(|_| "registered")
+        );
         if let Err(e) = registered {
             problems.push(lang.hotkey_unavailable(&hotkey.shortcut, e));
         }
@@ -83,7 +86,21 @@ fn register_hotkeys(app: &tauri::AppHandle, config: &Config, lang: Lang, tx: &Se
 }
 
 fn main() {
+    debug!(
+        "DisplaySwitch {} starting on {} {}, unix time {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    );
     let app = tauri::Builder::default()
+        // Must be the first plugin: a second launch exits here and leaves
+        // the running instance alone.
+        .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {
+            debug!("second launch ignored: already running");
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             // A background utility: no Dock icon, no window at launch.
@@ -95,7 +112,12 @@ fn main() {
             let cache_path = app.path().app_cache_dir()?.join("capabilities.json");
             let lang = Lang::system();
             let (config, config_problem) = Config::load_or_create(&config_path, lang);
-            debug!("config: {}", config_path.display());
+            debug!(
+                "language: {lang:?}; config: {}; cache: {}",
+                config_path.display(),
+                cache_path.display()
+            );
+            debug!("config: {config:?} (problem: {config_problem:?})");
 
             let (tx, rx) = mpsc::channel();
             let mut problems: Vec<String> = config_problem.into_iter().collect();

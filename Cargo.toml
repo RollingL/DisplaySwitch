@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ddc-core", "src-tauri"]
+members = ["crates/ddc-core", "crates/probe", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

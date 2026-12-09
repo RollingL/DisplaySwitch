@@ -1,0 +1,9 @@
+[package]
+name = "displayswitch-probe"
+description = "Command-line DDC/CI diagnostic for DisplaySwitch: read-only unless asked to run the switch test"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ddc-core = { path = "../ddc-core" }

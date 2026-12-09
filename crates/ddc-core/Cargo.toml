@@ -5,8 +5,16 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-# No dependencies: the macOS backend talks to IOKit through hand-written FFI.
+# No dependencies on macOS: that backend talks to IOKit through hand-written FFI.
 [dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+] }
 
 [features]
 # Exposes `ddc_core::mock`, an in-memory backend, to other crates' tests.

@@ -20,10 +20,15 @@ const INPUT_PREFIX: &str = "input|";
 
 pub fn create(app: &AppHandle, lang: Lang, tx: Sender<Event>, config_path: PathBuf) -> tauri::Result<()> {
     let menu = build_menu(app, lang, None)?;
-    let icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+    // macOS tints a template image to suit the menu bar. Elsewhere the tray
+    // can be dark or light, so use the coloured app icon.
+    #[cfg(target_os = "macos")]
+    let builder =
+        TrayIconBuilder::with_id(TRAY_ID).icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?);
+    #[cfg(not(target_os = "macos"))]
+    let builder = TrayIconBuilder::with_id(TRAY_ID).icon(Image::from_bytes(include_bytes!("../icons/32x32.png"))?);
     let (menu_tx, tray_tx) = (tx.clone(), tx);
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon_templated(icon)
+    builder
         .tooltip("DisplaySwitch")
         .menu(&menu)
         .show_menu_on_left_click(true)
@@ -69,7 +74,8 @@ fn apply(app: &AppHandle, lang: Lang, model: &MenuModel) -> tauri::Result<()> {
     };
     tray.set_menu(Some(build_menu(app, lang, Some(model))?))?;
     // A failure must be visible without opening the menu.
-    tray.set_title(model.error.as_ref().map(|_| "⚠"))?;
+    // The title is a macOS feature; other platforms only get the tooltip.
+    let _ = tray.set_title(model.error.as_ref().map(|_| "⚠"));
     tray.set_tooltip(Some(model.error.as_deref().unwrap_or("DisplaySwitch")))
 }
 

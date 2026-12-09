@@ -1,0 +1,102 @@
+name: Windows build
+
+on:
+  push:
+    branches:
+      - claude/project-thread-jhzckh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-cargo-
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build release
+        run: cargo build --release --locked -p displayswitch -p displayswitch-probe
+
+      # The target machine is offline and may not have the Visual C++
+      # runtime, so neither exe may depend on it.
+      - name: Check the C runtime is linked statically
+        shell: pwsh
+        run: |
+          foreach ($exe in 'displayswitch.exe', 'displayswitch-probe.exe') {
+            $bytes = [System.IO.File]::ReadAllBytes("target\release\$exe")
+            $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+            if ($text -match '(?i)vcruntime140|msvcp140|api-ms-win-crt') {
+              Write-Error "$exe still links the C runtime dynamically ($($Matches[0]))"
+              exit 1
+            }
+            "{0}: {1:N0} bytes, static CRT" -f $exe, $bytes.Length
+          }
+
+      - name: Smoke test the probe
+        shell: pwsh
+        run: |
+          & target\release\displayswitch-probe.exe --no-pause --log probe-ci-log.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test the app
+        shell: pwsh
+        run: |
+          $env:DISPLAYSWITCH_LOG = "$PWD\app-ci-log.txt"
+          $first = Start-Process target\release\displayswitch.exe -PassThru
+          Start-Sleep -Seconds 10
+          $second = Start-Process target\release\displayswitch.exe -PassThru
+          Start-Sleep -Seconds 5
+          $firstAlive = -not $first.HasExited
+          $secondExited = $second.HasExited
+          Get-Process displayswitch -ErrorAction SilentlyContinue | Format-Table Id, CPU, WorkingSet64, PrivateMemorySize64
+          Get-Process displayswitch -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (Test-Path app-ci-log.txt) { Get-Content app-ci-log.txt -Encoding utf8 }
+          if (-not $firstAlive) { Write-Error "the app exited on its own"; exit 1 }
+          if (-not $secondExited) { Write-Error "a second instance kept running"; exit 1 }
+          if (-not (Select-String -Path app-ci-log.txt -Pattern 'menu:' -Quiet)) { Write-Error "the menu was never built"; exit 1 }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = 'dist\DisplaySwitch-windows-x64'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item target\release\displayswitch.exe, target\release\displayswitch-probe.exe $out
+          Copy-Item packaging\windows\* $out
+          # The same checklist as .txt, which opens in Notepad on a double click.
+          Get-ChildItem packaging\windows\*.md | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $out ($_.BaseName + '.txt'))
+          }
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DisplaySwitch-windows-x64
+          path: dist/DisplaySwitch-windows-x64
+          if-no-files-found: error
