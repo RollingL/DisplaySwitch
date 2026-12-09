@@ -50,6 +50,9 @@ pub struct WorkerConfig {
     pub retry_backoff: Duration,
     /// Minimum time between the end of one DDC command and the start of the next.
     pub min_interval: Duration,
+    /// Minimum time between the end of a write and the start of the next
+    /// command. A display that is changing input does not answer for a while.
+    pub settle_after_write: Duration,
 }
 
 impl Default for WorkerConfig {
@@ -57,9 +60,12 @@ impl Default for WorkerConfig {
         WorkerConfig {
             timeout: Duration::from_secs(2),
             capabilities_timeout: Duration::from_secs(10),
-            max_attempts: 3,
+            // A display shared by two computers sometimes answers one with
+            // garbage while it is talking to the other; a few tries ride that out.
+            max_attempts: 5,
             retry_backoff: Duration::from_millis(50),
             min_interval: Duration::from_millis(50),
+            settle_after_write: Duration::from_millis(500),
         }
     }
 }
@@ -108,6 +114,7 @@ impl Worker {
                 channel: None,
                 capabilities: None,
                 last_command: None,
+                last_write: None,
             };
             state.run(rx)
         })?;
@@ -234,6 +241,7 @@ struct State {
     channel: Option<Box<dyn DdcChannel>>,
     capabilities: Option<Arc<str>>,
     last_command: Option<Instant>,
+    last_write: Option<Instant>,
 }
 
 impl State {
@@ -294,11 +302,12 @@ impl State {
     }
 
     fn attempt(&mut self, request: Request) -> Outcome {
-        if let Some(last) = self.last_command {
-            let since = last.elapsed();
-            if since < self.config.min_interval {
-                thread::sleep(self.config.min_interval - since);
-            }
+        let wait =
+            |since: Option<Instant>, gap: Duration| since.map_or(Duration::ZERO, |t| gap.saturating_sub(t.elapsed()));
+        let pause = wait(self.last_command, self.config.min_interval)
+            .max(wait(self.last_write, self.config.settle_after_write));
+        if !pause.is_zero() {
+            thread::sleep(pause);
         }
         let channel = match &mut self.channel {
             Some(channel) => channel,
@@ -310,6 +319,9 @@ impl State {
             Request::Capabilities => channel.capabilities().map(|text| Reply::Capabilities(Arc::from(text))),
         };
         self.last_command = Some(Instant::now());
+        if matches!(request, Request::SetVcp { .. }) {
+            self.last_write = self.last_command;
+        }
         if let Ok(Reply::Capabilities(text)) = &result {
             self.capabilities = Some(text.clone());
         }

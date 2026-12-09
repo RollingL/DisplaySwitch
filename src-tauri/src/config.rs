@@ -1,7 +1,7 @@
 //! User configuration (`config.json` in the app config directory) and the
 //! on-disk cache of capabilities strings.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -25,12 +25,30 @@ pub struct Config {
     /// Omit to use the built-in list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_inputs: Option<Vec<InputEntry>>,
+    /// Ids of the displays this app controls. Only these are ever read or
+    /// written, appear in the menu, or answer to hotkeys. Until this is set,
+    /// a display is controlled only if it is the only one there is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controlled: Option<Vec<String>>,
+    /// Per-display settings, by display id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub displays: BTreeMap<String, DisplayConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DisplayConfig {
+    /// The inputs to offer for this display, replacing the list it reports
+    /// about itself. For displays whose own list is wrong or incomplete, and
+    /// for giving inputs names such as "Mac mini".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<InputEntry>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hotkey {
     pub shortcut: String,
-    /// Display id this hotkey controls. Omit to control every display.
+    /// The controlled display this hotkey acts on. Omit to act on every
+    /// controlled display, which is usually just one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
     #[serde(flatten)]
@@ -67,6 +85,38 @@ impl Default for Config {
                 action: Action::Toggle { inputs: vec![15, 17] },
             }],
             fallback_inputs: None,
+            controlled: None,
+            displays: BTreeMap::new(),
+        }
+    }
+}
+
+impl Config {
+    /// The displays to control out of `available`, and whether the user
+    /// still has to choose. Nothing is controlled that the user did not
+    /// pick, with one exception: a display that is the only one.
+    pub fn controlled_among(&self, available: &[String]) -> (Vec<String>, bool) {
+        if let Some(chosen) = &self.controlled {
+            return (
+                available.iter().filter(|id| chosen.contains(id)).cloned().collect(),
+                false,
+            );
+        }
+        // Configs from before displays were chosen explicitly: a hotkey
+        // that names a display means that display is wanted.
+        let named: Vec<&String> = self
+            .hotkeys
+            .iter()
+            .filter_map(|hotkey| hotkey.display.as_ref())
+            .collect();
+        let from_hotkeys: Vec<String> = available.iter().filter(|id| named.contains(id)).cloned().collect();
+        if !from_hotkeys.is_empty() {
+            return (from_hotkeys, false);
+        }
+        match available {
+            [only] => (vec![only.clone()], false),
+            [] => (Vec::new(), false),
+            _ => (Vec::new(), true),
         }
     }
 }
@@ -160,6 +210,52 @@ mod tests {
         assert_eq!(config.hotkeys[1].display.as_deref(), Some("DEL-427A-00000001"));
         assert_eq!(config.hotkeys[2].action, Action::Toggle { inputs: vec![] });
         assert_eq!(config.fallback_inputs.unwrap()[0].name, "PC");
+        assert!(config.displays.is_empty());
+    }
+
+    #[test]
+    fn display_overrides_round_trip() {
+        let text = r#"{
+            "hotkeys": [{ "shortcut": "Control+Alt+Shift+I", "action": "toggle", "inputs": [15, 17] }],
+            "controlled": ["HWP-76F3-00000001"],
+            "displays": {
+                "HWP-76F3-00000001": { "inputs": [{ "value": 16, "name": "PC" }, { "value": 17, "name": "Mac mini" }] }
+            }
+        }"#;
+        let config: Config = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            config.controlled.as_deref(),
+            Some(&["HWP-76F3-00000001".to_string()][..])
+        );
+        let inputs = config.displays["HWP-76F3-00000001"].inputs.as_ref().unwrap();
+        assert_eq!(inputs[1].name, "Mac mini");
+        let again: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(again, config);
+        // Nothing about displays is written when there is nothing to say.
+        let default = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!default.contains("displays") && !default.contains("controlled"));
+    }
+
+    #[test]
+    fn only_chosen_displays_are_controlled() {
+        let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let three = ids(&["HP", "BENQ", "DELL"]);
+        let mut config = Config::default();
+
+        // Nothing chosen: a lone display is controlled, several are not.
+        assert_eq!(config.controlled_among(&ids(&["DELL"])), (ids(&["DELL"]), false));
+        assert_eq!(config.controlled_among(&three), (ids(&[]), true));
+        assert_eq!(config.controlled_among(&[]), (ids(&[]), false));
+
+        // An older config whose hotkey names a display keeps working.
+        config.hotkeys[0].display = Some("DELL".into());
+        assert_eq!(config.controlled_among(&three), (ids(&["DELL"]), false));
+
+        // An explicit choice wins, and is not second-guessed when empty or absent.
+        config.controlled = Some(ids(&["BENQ", "GONE"]));
+        assert_eq!(config.controlled_among(&three), (ids(&["BENQ"]), false));
+        config.controlled = Some(Vec::new());
+        assert_eq!(config.controlled_among(&ids(&["DELL"])), (ids(&[]), false));
     }
 
     #[test]

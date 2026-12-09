@@ -1,66 +1,93 @@
 "use strict";
 
-// Settings page: edit the hotkey bindings and hand them to the app, which
-// validates them, re-registers the hotkeys and writes config.json.
+// Settings page: choose which displays the app controls, correct or rename
+// their inputs, and edit the hotkeys. The app validates what is saved,
+// re-registers the hotkeys and writes config.json.
 
 const invoke = window.__TAURI__.core.invoke;
 
 const TEXT = {
   en: {
+    displays: "Displays to control",
+    displaysIntro: "Only ticked displays are read, switched and shown in the menu. The others are never touched.",
+    choose: "Several displays are connected. Tick the one you want to control, then click Save.",
+    noDisplays: "No display that supports DDC/CI was found.",
+    notConnected: "not connected",
+    inputsTitle: "Inputs",
+    inputsIntro:
+      "Rename an input to what is plugged into it, or correct the list if the display reports it wrongly. The number is the display's code for the input.",
+    customNote: "edited list",
+    pending: "This display's inputs appear here a few seconds after you click Save.",
+    inputName: "Name",
+    inputNumber: "Number",
+    addInput: "Add Input",
+    restore: "Use the Display's Own List",
     hotkeys: "Hotkeys",
-    intro: "Press a hotkey in any app to switch a display's input.",
+    intro: "Press a hotkey in any app to switch input.",
     add: "Add Hotkey",
-    reset: "Restore Defaults",
+    reset: "Restore Default Hotkeys",
     save: "Save",
     remove: "Remove",
     actionToggle: "Switch between inputs",
     actionSwitch: "Switch to one input",
     action: "Action",
     display: "Display",
-    allDisplays: "All displays",
-    notConnected: "not connected",
+    allDisplays: "All controlled displays",
     input: "Input",
-    inputs: "Inputs to switch between (none selected = all)",
+    inputs: "Inputs to switch between (none ticked = all)",
     record: "Click to set hotkey",
     press: "Press the keys… Esc cancels",
     needModifier: "Include a modifier key such as Ctrl, Alt or Shift.",
     duplicate: "Same key combination as hotkey {n}.",
-    saved: "Saved. The hotkeys are active now.",
+    saved: "Saved. The changes are active now.",
     unsaved: "Unsaved changes",
     notSaved: "Not saved. Fix the marked hotkeys.",
-    resetDone: "Defaults restored. Click Save to apply.",
+    badInputs: "Not saved. {name}: every input needs a name and its own number from 0 to 255.",
+    resetDone: "Default hotkeys restored. Click Save to apply.",
     failed: "Could not reach the app: {e}",
     empty: "No hotkeys yet. Add one to switch inputs from the keyboard.",
   },
   zh: {
+    displays: "受控显示器",
+    displaysIntro: "只有勾选的显示器才会被读取、切换，并出现在菜单里。没勾选的显示器程序完全不会去碰。",
+    choose: "检测到多台显示器。请勾选你想控制的那一台，然后点“保存”。",
+    noDisplays: "没有找到支持 DDC/CI 的显示器。",
+    notConnected: "未连接",
+    inputsTitle: "输入源",
+    inputsIntro: "可以把输入源改名成它接的设备；显示器自报的列表不对时，也可以在这里改。编号是显示器内部对这个输入源的代号。",
+    customNote: "已手动修改",
+    pending: "点“保存”后稍等几秒，这里会列出这台显示器的输入源。",
+    inputName: "名称",
+    inputNumber: "编号",
+    addInput: "添加输入源",
+    restore: "恢复为显示器自报的列表",
     hotkeys: "快捷键",
-    intro: "在任何程序里按下快捷键，即可切换显示器的输入源。",
+    intro: "在任何程序里按下快捷键，即可切换输入源。",
     add: "添加快捷键",
-    reset: "恢复默认",
+    reset: "恢复默认快捷键",
     save: "保存",
     remove: "删除",
     actionToggle: "在输入源之间切换",
     actionSwitch: "切到指定输入源",
     action: "动作",
     display: "显示器",
-    allDisplays: "全部显示器",
-    notConnected: "未连接",
+    allDisplays: "全部受控显示器",
     input: "输入源",
     inputs: "来回切换的输入源（都不选 = 全部）",
     record: "点击设置快捷键",
     press: "请按下组合键… 按 Esc 取消",
     needModifier: "快捷键必须包含修饰键，例如 Ctrl、Alt 或 Shift。",
     duplicate: "与第 {n} 条快捷键重复。",
-    saved: "已保存，新的快捷键已生效。",
+    saved: "已保存，修改已生效。",
     unsaved: "有未保存的修改",
     notSaved: "未保存，请修改标出的快捷键。",
-    resetDone: "已恢复默认，点击“保存”生效。",
+    badInputs: "未保存。{name}：每个输入源都要有名称，编号必须是 0 到 255 且互不相同。",
+    resetDone: "已恢复默认快捷键，点击“保存”生效。",
     failed: "无法连接应用：{e}",
     empty: "还没有快捷键。添加一条，就能用键盘切换输入源。",
   },
 };
 
-const MODIFIERS = ["Control", "Alt", "Shift", "Super"];
 const MODIFIER_LABELS = {
   macos: { Control: "⌃", Alt: "⌥", Shift: "⇧", Super: "⌘" },
   other: { Control: "Ctrl", Alt: "Alt", Shift: "Shift", Super: "Win" },
@@ -88,10 +115,18 @@ const state = {
   platform: "macos",
   hotkeys: [],
   defaults: [],
-  displays: [],
+  // Every display found: { id, name }.
+  available: [],
+  // Ids of the ticked displays.
+  controlled: new Set(),
+  needsChoice: false,
+  // Per display id: { inputs, reported, custom }. Only displays the app
+  // already controls have an entry; a newly ticked one gets it after saving.
+  lists: new Map(),
   commonInputs: [],
   errors: new Map(),
   recording: null,
+  dirty: false,
 };
 
 const rows = document.getElementById("rows");
@@ -145,16 +180,25 @@ function normalized(shortcut) {
   return parts.sort().join("+");
 }
 
-/** The inputs to offer for a binding: its display's own, else everyone's. */
+function displayName(id) {
+  const found = state.available.find((d) => d.id === id);
+  return found ? found.name : `${id} (${t("notConnected")})`;
+}
+
+function controlledIds() {
+  return state.available.map((d) => d.id).filter((id) => state.controlled.has(id));
+}
+
+/** The inputs to offer for a hotkey: its display's, else every controlled display's. */
 function inputsFor(hotkey) {
-  const display = state.displays.find((d) => d.id === hotkey.display);
-  let inputs = display ? display.inputs : state.displays.flatMap((d) => d.inputs);
+  const ids = hotkey.display ? [hotkey.display] : controlledIds();
+  let inputs = ids.flatMap((id) => (state.lists.has(id) ? state.lists.get(id).inputs : []));
   if (inputs.length === 0) inputs = state.commonInputs;
   const seen = new Map();
   for (const input of inputs) {
-    if (!seen.has(input.value)) seen.set(input.value, input.name);
+    if (Number.isInteger(input.value) && !seen.has(input.value)) seen.set(input.value, input.name);
   }
-  // Keep whatever the binding already uses, even if no display offers it now.
+  // Keep whatever the hotkey already uses, even if no display offers it now.
   const used = hotkey.action === "switch" ? [hotkey.input] : hotkey.inputs || [];
   for (const value of used) {
     if (value != null && !seen.has(value)) seen.set(value, `Input ${value}`);
@@ -175,11 +219,135 @@ function setStatus(text, kind = "") {
 }
 
 function changed() {
+  state.dirty = true;
   setStatus(t("unsaved"));
 }
 
 function render() {
   stopRecording();
+  renderAvailable();
+  renderInputLists();
+  renderHotkeys();
+}
+
+// Displays to control.
+
+function renderAvailable() {
+  const list = document.getElementById("available");
+  list.replaceChildren();
+  for (const display of state.available) {
+    const item = document.createElement("li");
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = state.controlled.has(display.id);
+    box.addEventListener("change", () => {
+      if (box.checked) state.controlled.add(display.id);
+      else state.controlled.delete(display.id);
+      changed();
+      render();
+    });
+    const id = document.createElement("span");
+    id.className = "hint id";
+    id.textContent = display.id;
+    label.append(box, document.createTextNode(` ${display.name} `), id);
+    item.append(label);
+    list.append(item);
+  }
+  document.getElementById("none").hidden = state.available.length > 0;
+  document.getElementById("choose").hidden = !(state.needsChoice && state.controlled.size === 0);
+}
+
+// Input lists.
+
+function renderInputLists() {
+  const host = document.getElementById("input-lists");
+  host.replaceChildren();
+  const ids = controlledIds();
+  document.getElementById("inputs-section").hidden = ids.length === 0;
+  for (const id of ids) host.append(buildInputList(id));
+}
+
+function buildInputList(id) {
+  const card = document.getElementById("input-list").content.firstElementChild.cloneNode(true);
+  applyText(card);
+  card.querySelector(".name").textContent = displayName(id);
+  const list = state.lists.get(id);
+  const table = card.querySelector("table");
+  const actions = card.querySelector(".actions");
+  if (!list || (!list.custom && list.reported.length === 0)) {
+    // Ticked just now, or still being read: nothing to edit yet.
+    card.querySelector(".pending").hidden = false;
+    table.hidden = true;
+    actions.hidden = true;
+    return card;
+  }
+  card.querySelector(".custom-note").hidden = !list.custom;
+  card.querySelector(".restore").hidden = !list.custom;
+  const edited = () => {
+    list.custom = true;
+    changed();
+  };
+  const body = card.querySelector("tbody");
+  list.inputs.forEach((input, index) => {
+    const row = document.createElement("tr");
+    const name = document.createElement("input");
+    name.type = "text";
+    name.value = input.name;
+    name.maxLength = 40;
+    name.addEventListener("input", () => {
+      input.name = name.value;
+      edited();
+    });
+    // Other parts of the page show the name: redraw them once editing ends.
+    name.addEventListener("change", render);
+    const number = document.createElement("input");
+    number.type = "number";
+    number.min = "0";
+    number.max = "255";
+    number.value = String(input.value);
+    number.addEventListener("input", () => {
+      const value = Number(number.value);
+      input.value = number.value !== "" && Number.isInteger(value) && value >= 0 && value <= 255 ? value : null;
+      number.classList.toggle("bad", input.value === null);
+      edited();
+    });
+    number.addEventListener("change", render);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "danger";
+    remove.textContent = t("remove");
+    remove.addEventListener("click", () => {
+      list.inputs.splice(index, 1);
+      edited();
+      render();
+    });
+    for (const control of [name, number, remove]) {
+      const cell = document.createElement("td");
+      cell.append(control);
+      row.append(cell);
+    }
+    body.append(row);
+  });
+  card.querySelector(".add-input").addEventListener("click", () => {
+    const used = new Set(list.inputs.map((input) => input.value));
+    const free = [15, 16, 17, 18, 27, ...Array(256).keys()].find((value) => !used.has(value));
+    list.inputs.push({ value: free, name: `Input ${free}` });
+    edited();
+    render();
+  });
+  card.querySelector(".restore").addEventListener("click", () => {
+    list.inputs = structuredClone(list.reported);
+    list.custom = false;
+    changed();
+    render();
+  });
+  return card;
+}
+
+// Hotkeys.
+
+function renderHotkeys() {
   rows.replaceChildren();
   state.hotkeys.forEach((hotkey, index) => rows.append(buildRow(hotkey, index)));
   document.getElementById("empty").hidden = state.hotkeys.length > 0;
@@ -218,13 +386,17 @@ function buildRow(hotkey, index) {
     render();
   });
 
+  // Which display: only worth asking when more than one is controlled, or
+  // when the hotkey already names one.
+  const ids = controlledIds();
   const display = row.querySelector(".display");
   display.append(option("", t("allDisplays")));
-  for (const d of state.displays) display.append(option(d.id, d.name));
-  if (hotkey.display && !state.displays.some((d) => d.id === hotkey.display)) {
-    display.append(option(hotkey.display, `${hotkey.display} (${t("notConnected")})`));
+  for (const id of ids) display.append(option(id, displayName(id)));
+  if (hotkey.display && !ids.includes(hotkey.display)) {
+    display.append(option(hotkey.display, displayName(hotkey.display)));
   }
   display.value = hotkey.display || "";
+  row.querySelector(".display-field").hidden = ids.length < 2 && !hotkey.display;
   display.addEventListener("change", () => {
     hotkey.display = display.value || null;
     changed();
@@ -346,42 +518,75 @@ document.getElementById("add").addEventListener("click", () => {
 document.getElementById("reset").addEventListener("click", () => {
   state.hotkeys = structuredClone(state.defaults);
   state.errors.clear();
+  state.dirty = true;
   render();
   setStatus(t("resetDone"));
 });
 
 document.getElementById("save").addEventListener("click", async () => {
   stopRecording();
+  const controlled = controlledIds();
+  const displays = {};
+  for (const id of controlled) {
+    const list = state.lists.get(id);
+    if (!list || !list.custom) continue;
+    const numbers = list.inputs.map((input) => input.value);
+    const valid =
+      list.inputs.length > 0 &&
+      list.inputs.every((input) => input.value !== null && input.name.trim() !== "") &&
+      new Set(numbers).size === numbers.length;
+    if (!valid) {
+      setStatus(t("badInputs", { name: displayName(id) }), "bad");
+      return;
+    }
+    displays[id] = list.inputs;
+  }
+  // A hotkey bound to a display that was just unticked falls back to all.
+  for (const hotkey of state.hotkeys) {
+    if (hotkey.display && !controlled.includes(hotkey.display)) hotkey.display = null;
+  }
   try {
-    const outcome = await invoke("save_hotkeys", { hotkeys: state.hotkeys });
+    const outcome = await invoke("save_settings", { hotkeys: state.hotkeys, controlled, displays });
     state.errors = new Map(outcome.errors.map((error) => [error.index, error.message]));
     render();
-    if (!outcome.saved) {
-      setStatus(t("notSaved"), "bad");
-    } else if (outcome.message) {
-      setStatus(outcome.message, "bad");
-    } else {
+    if (outcome.saved && !outcome.message) {
+      state.dirty = false;
       setStatus(t("saved"), "good");
+      // The app now reads any newly ticked display; fetch what it learns.
+      // This asks the app for its state, it does not make it read a display.
+      for (const delay of [400, 2500, 5000, 9000]) {
+        setTimeout(() => {
+          if (!state.dirty && !state.recording) load(true);
+        }, delay);
+      }
+    } else {
+      setStatus(outcome.message || t("notSaved"), "bad");
     }
   } catch (error) {
     setStatus(t("failed", { e: String(error) }), "bad");
   }
 });
 
-async function load() {
+async function load(quiet = false) {
   try {
-    const view = await invoke("get_settings");
+    // Only the first load makes the app look at the displays again.
+    const view = await invoke("get_settings", { refresh: !quiet });
     state.lang = view.lang;
     state.platform = view.platform;
     state.hotkeys = view.hotkeys;
     state.defaults = view.defaults;
-    state.displays = view.displays;
+    state.available = view.available.map((d) => ({ id: d.id, name: d.name }));
+    state.controlled = new Set(view.available.filter((d) => d.controlled).map((d) => d.id));
+    state.needsChoice = view.needs_choice;
+    state.lists = new Map(
+      view.displays.map((d) => [d.id, { inputs: d.inputs, reported: d.reported, custom: d.custom }]),
+    );
     state.commonInputs = view.common_inputs;
     document.documentElement.lang = view.lang === "zh" ? "zh-Hans" : "en";
     applyText(document);
     render();
   } catch (error) {
-    setStatus(t("failed", { e: String(error) }), "bad");
+    if (!quiet) setStatus(t("failed", { e: String(error) }), "bad");
   }
 }
 

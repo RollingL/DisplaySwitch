@@ -2,13 +2,23 @@
 //! monitor handles.
 //!
 //! Windows does the DDC/CI framing and timing itself, so this only maps the
-//! calls. Display ids come from the EDID that Windows keeps in the registry
-//! for each monitor, so a display has the same id here as on macOS. When the
-//! EDID cannot be found the id falls back to the adapter name and index,
-//! which is only stable while the cabling stays the same.
+//! calls. Display ids are built from the EDID that Windows keeps in the
+//! registry for each monitor, by the same rule as on macOS. When the EDID
+//! cannot be found the id falls back to the adapter name and index, which is
+//! only stable while the cabling stays the same.
 //!
-//! A display that is showing another computer's input is usually reported as
-//! unplugged by Windows and cannot be reached from here until it comes back.
+//! The id is that of the display as seen on this cable, not of the physical
+//! display: many displays present a different EDID product code on each
+//! input (a Dell U3223QE is 427B on DisplayPort and 427A on HDMI). Two
+//! computers sharing a display therefore know it by different ids. That is
+//! harmless, since each computer keeps its own config, but ids must not be
+//! compared across machines.
+//!
+//! Observed with a Dell U3223QE on DisplayPort: Windows
+//! keeps the monitor handle and DDC keeps working while the display shows
+//! another computer's input, so it can be switched back from here. Displays
+//! and drivers that drop the monitor instead cannot be reached until the
+//! display comes back.
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};

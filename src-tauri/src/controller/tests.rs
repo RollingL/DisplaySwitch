@@ -6,7 +6,7 @@ use ddc_core::mock::Mock;
 use ddc_core::{DisplayId, Error, Manager, Request, WorkerConfig};
 
 use super::*;
-use crate::config::{Action, Config, Hotkey};
+use crate::config::{Action, Config, DisplayConfig, Hotkey, InputEntry};
 use crate::i18n::Lang;
 
 const CAPS: &str = "(prot(monitor)vcp(10 60(1B 0F 11 ) D6(01 04))mccs_ver(2.1))";
@@ -29,12 +29,21 @@ struct Rig {
 impl Rig {
     /// A display "A" on HDMI 1 (reading 0x1111, as a Dell does).
     fn new(config: Config, cache_path: Option<PathBuf>) -> Rig {
-        let mock = Mock::with_display("A");
+        Rig::with_displays(config, cache_path, &["A"])
+    }
+
+    fn with_displays(config: Config, cache_path: Option<PathBuf>, displays: &[&str]) -> Rig {
+        let mock = Arc::new(Mock::default());
+        for display in displays {
+            mock.add_display(display);
+        }
         mock.values.lock().unwrap().insert(0x60, 0x1111);
         *mock.capabilities.lock().unwrap() = CAPS.into();
         let worker_config = WorkerConfig {
             min_interval: Duration::ZERO,
+            settle_after_write: Duration::ZERO,
             retry_backoff: Duration::from_millis(1),
+            max_attempts: 3,
             ..WorkerConfig::default()
         };
         let manager = Manager::new(mock.clone(), worker_config);
@@ -50,12 +59,31 @@ impl Rig {
         }
     }
 
+    /// Three displays like the ones on the Windows test machine: an HP that
+    /// reads an input it does not list, a BenQ on DisplayPort 1, and a Dell
+    /// showing the other computer.
+    fn three(config: Config) -> Rig {
+        let rig = Rig::with_displays(config, None, &["HP", "BENQ", "DELL"]);
+        rig.mock.set_value("HP", 0x60, 0x0010);
+        rig.mock.set_value("BENQ", 0x60, 0x000F);
+        rig.mock.set_value("DELL", 0x60, 0x0F11);
+        rig
+    }
+
     /// Handles an event and everything the workers report back because of it.
     fn send(&mut self, event: Event) {
         self.controller.handle(event);
         while let Ok(event) = self.rx.recv_timeout(Duration::from_millis(150)) {
             self.controller.handle(event);
         }
+    }
+
+    fn control(&mut self, displays: &[&str]) {
+        self.send(Event::SetConfig {
+            hotkeys: self.controller.config.hotkeys.clone(),
+            controlled: Some(displays.iter().map(|d| d.to_string()).collect()),
+            displays: self.controller.config.displays.clone(),
+        });
     }
 
     fn writes(&self) -> Vec<(u8, u16)> {
@@ -69,6 +97,27 @@ impl Rig {
             .collect()
     }
 
+    /// Which display was switched to what, in order.
+    fn switches(&self) -> Vec<(String, u16)> {
+        let calls = self.mock.calls.lock().unwrap();
+        calls
+            .iter()
+            .filter_map(|call| match call.request {
+                Request::SetVcp { code: 0x60, value } => Some((call.display.0.clone(), value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Displays that received any command at all.
+    fn touched(&self) -> Vec<String> {
+        let calls = self.mock.calls.lock().unwrap();
+        let mut ids: Vec<String> = calls.iter().map(|call| call.display.0.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     fn current(&self) -> Vec<String> {
         let model = self.controller.model();
         model.displays[0]
@@ -78,16 +127,35 @@ impl Rig {
             .map(|i| i.name.clone())
             .collect()
     }
-}
 
-fn a() -> DisplayId {
-    DisplayId("A".into())
+    fn reads(&self) -> usize {
+        let requests = self.mock.requests();
+        requests.iter().filter(|r| **r == Request::GetVcp(0x60)).count()
+    }
 }
 
 fn hotkey() -> Event {
     Event::Hotkey {
         binding: 0,
         at: Instant::now(),
+    }
+}
+
+fn select(display: &str, input: u8) -> Event {
+    Event::Select {
+        display: DisplayId(display.into()),
+        input,
+    }
+}
+
+fn binding(display: Option<&str>, action: Action) -> Config {
+    Config {
+        hotkeys: vec![Hotkey {
+            shortcut: "x".into(),
+            display: display.map(str::to_string),
+            action,
+        }],
+        ..Config::default()
     }
 }
 
@@ -104,8 +172,9 @@ fn refresh_lists_advertised_inputs_and_marks_the_current_one() {
 
     let model = rig.controller.model();
     assert_eq!(model.error, None);
+    assert!(!model.needs_choice);
     assert_eq!(model.displays.len(), 1);
-    assert!(!model.displays[0].loading);
+    assert!(!model.displays[0].loading && !model.displays[0].custom);
     let names: Vec<&str> = model.displays[0].inputs.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, ["USB-C", "DisplayPort 1", "HDMI 1"]);
     assert_eq!(rig.current(), ["HDMI 1"]);
@@ -119,13 +188,8 @@ fn refresh_is_throttled_and_only_rerenders_on_change() {
     rig.send(Event::Refresh);
     let renders = rig.renders.lock().unwrap().len();
     rig.send(Event::Refresh);
-    let reads = rig
-        .mock
-        .requests()
-        .iter()
-        .filter(|r| **r == Request::GetVcp(0x60))
-        .count();
-    assert_eq!(reads, 1);
+    rig.send(Event::Refresh);
+    assert_eq!(rig.reads(), 1);
     assert_eq!(rig.renders.lock().unwrap().len(), renders);
 }
 
@@ -146,9 +210,9 @@ fn capabilities_are_cached_on_disk_across_launches() {
 #[test]
 fn unreadable_capabilities_fall_back_to_the_configured_inputs() {
     let config = Config {
-        fallback_inputs: Some(vec![config::InputEntry {
-            value: 15,
-            name: "PC".into(),
+        fallback_inputs: Some(vec![InputEntry {
+            value: 17,
+            name: "Mac".into(),
         }]),
         ..Config::default()
     };
@@ -157,7 +221,7 @@ fn unreadable_capabilities_fall_back_to_the_configured_inputs() {
     rig.send(Event::Refresh);
     let model = rig.controller.model();
     assert_eq!(model.displays[0].inputs.len(), 1);
-    assert_eq!(model.displays[0].inputs[0].name, "PC");
+    assert_eq!(model.displays[0].inputs[0].name, "Mac");
 }
 
 #[test]
@@ -165,21 +229,33 @@ fn choosing_an_input_writes_it_once_and_moves_the_check_mark() {
     let mut rig = Rig::new(Config::default(), None);
     rig.send(Event::Refresh);
     let renders = rig.renders.lock().unwrap().len();
-    rig.send(Event::Select {
-        display: a(),
-        input: 15,
-    });
+    rig.send(select("A", 15));
     assert_eq!(rig.writes(), [(0x60, 15)]);
     assert_eq!(rig.current(), ["DisplayPort 1"]);
     assert_eq!(rig.controller.model().error, None);
 
-    // Choosing the input that is already current still redraws the menu,
-    // because the native item has flipped its own check mark.
-    rig.send(Event::Select {
-        display: a(),
-        input: 15,
-    });
-    assert_eq!(rig.renders.lock().unwrap().len(), renders + 2);
+    // Clicking it again, however often, sends nothing: the display would
+    // only blank and resync. The menu is still redrawn, because the native
+    // item has flipped its own check mark.
+    rig.send(select("A", 15));
+    rig.send(select("A", 15));
+    assert_eq!(rig.writes(), [(0x60, 15)]);
+    assert_eq!(rig.renders.lock().unwrap().len(), renders + 3);
+    assert_eq!(rig.current(), ["DisplayPort 1"]);
+}
+
+#[test]
+fn old_knowledge_does_not_suppress_a_switch() {
+    // The other computer may have switched the display since it was last read.
+    let mut rig = Rig::new(binding(None, Action::Switch { input: 17 }), None);
+    rig.send(Event::Refresh);
+    assert_eq!(rig.current(), ["HDMI 1"]);
+    rig.send(hotkey());
+    assert!(rig.writes().is_empty());
+
+    rig.controller.age_knowledge();
+    rig.send(hotkey());
+    assert_eq!(rig.writes(), [(0x60, 17)]);
 }
 
 #[test]
@@ -191,10 +267,24 @@ fn hotkey_toggles_between_the_configured_inputs() {
     assert_eq!(rig.writes(), [(0x60, 15)]);
     assert_eq!(rig.current(), ["DisplayPort 1"]);
 
-    // The second press reads the display again rather than trusting memory.
+    // Pressed again straight away: the display is busy switching, so the
+    // toggle goes by what was just written instead of asking.
     rig.send(hotkey());
     assert_eq!(rig.writes(), [(0x60, 15), (0x60, 17)]);
     assert_eq!(rig.current(), ["HDMI 1"]);
+    assert_eq!(rig.reads(), 1);
+}
+
+#[test]
+fn toggle_reads_the_display_when_its_knowledge_is_old() {
+    let mut rig = Rig::new(Config::default(), None);
+    rig.send(Event::Refresh);
+    // Meanwhile the display was switched from the other computer.
+    rig.mock.set_value("A", 0x60, 0x110F);
+    rig.controller.age_knowledge();
+    rig.send(hotkey());
+    assert_eq!(rig.reads(), 2);
+    assert_eq!(rig.writes(), [(0x60, 17)]);
 }
 
 #[test]
@@ -208,15 +298,7 @@ fn hotkey_reaches_the_worker_quickly_even_before_the_first_refresh() {
 
 #[test]
 fn toggle_with_no_list_cycles_through_what_the_display_offers() {
-    let config = Config {
-        hotkeys: vec![Hotkey {
-            shortcut: "x".into(),
-            display: None,
-            action: Action::Toggle { inputs: vec![] },
-        }],
-        ..Config::default()
-    };
-    let mut rig = Rig::new(config, None);
+    let mut rig = Rig::new(binding(None, Action::Toggle { inputs: vec![] }), None);
     rig.send(Event::Refresh);
     rig.send(hotkey());
     // Advertised order is USB-C, DP 1, HDMI 1; after HDMI 1 comes USB-C.
@@ -224,22 +306,25 @@ fn toggle_with_no_list_cycles_through_what_the_display_offers() {
 }
 
 #[test]
+fn toggle_leaves_a_display_on_some_other_input_alone() {
+    let mut rig = Rig::new(Config::default(), None);
+    rig.mock.set_value("A", 0x60, 27);
+    rig.send(Event::Refresh);
+    rig.send(hotkey());
+    assert!(rig.writes().is_empty());
+    let error = rig.controller.model().error.expect("the user is told why");
+    assert!(error.starts_with("A is on USB-C"), "{error}");
+}
+
+#[test]
 fn switch_hotkey_goes_straight_to_its_input_on_the_named_display_only() {
-    let bind = |display: &str| Config {
-        hotkeys: vec![Hotkey {
-            shortcut: "x".into(),
-            display: Some(display.into()),
-            action: Action::Switch { input: 27 },
-        }],
-        ..Config::default()
-    };
-    let mut rig = Rig::new(bind("A"), None);
+    let mut rig = Rig::new(binding(Some("A"), Action::Switch { input: 27 }), None);
     rig.send(Event::Refresh);
     rig.send(hotkey());
     assert_eq!(rig.writes(), [(0x60, 27)]);
     assert!(rig.controller.last_latency.unwrap() < Duration::from_millis(100));
 
-    let mut other = Rig::new(bind("B"), None);
+    let mut other = Rig::new(binding(Some("B"), Action::Switch { input: 27 }), None);
     other.send(Event::Refresh);
     other.send(hotkey());
     assert!(other.writes().is_empty());
@@ -251,10 +336,7 @@ fn failed_switch_is_shown_until_one_succeeds() {
     let mut rig = Rig::new(Config::default(), None);
     rig.send(Event::Refresh);
     rig.mock.fail_next([Error::UnsupportedVcp(0x60)]);
-    rig.send(Event::Select {
-        display: a(),
-        input: 15,
-    });
+    rig.send(select("A", 15));
     let error = rig.controller.model().error.expect("error is shown");
     assert!(error.starts_with("Could not switch A to DisplayPort 1"), "{error}");
     assert_eq!(rig.current(), ["HDMI 1"]);
@@ -268,10 +350,7 @@ fn failed_switch_is_shown_until_one_succeeds() {
     rig.send(Event::Refresh);
     assert!(rig.controller.model().error.is_some());
 
-    rig.send(Event::Select {
-        display: a(),
-        input: 15,
-    });
+    rig.send(select("A", 15));
     assert_eq!(rig.controller.model().error, None);
     assert_eq!(rig.current(), ["DisplayPort 1"]);
 }
@@ -282,12 +361,73 @@ fn transport_errors_are_retried_before_the_user_hears_about_them() {
     rig.send(Event::Refresh);
     let io = Error::Io { op: "test", code: 1 };
     rig.mock.fail_next([io.clone(), io]);
-    rig.send(Event::Select {
-        display: a(),
-        input: 15,
-    });
+    rig.send(select("A", 15));
     assert_eq!(rig.controller.model().error, None);
     assert_eq!(rig.current(), ["DisplayPort 1"]);
+}
+
+#[test]
+fn a_display_busy_switching_keeps_its_check_mark() {
+    // After a switch a real display fails reads for a couple of seconds, and
+    // may report the old input for a moment longer.
+    let mut rig = Rig::new(Config::default(), None);
+    rig.send(Event::Refresh);
+    rig.send(select("A", 15));
+
+    let busy = Error::Io {
+        op: "GetVCPFeatureAndVCPFeatureReply",
+        code: 0xC026_2589,
+    };
+    rig.mock.fail_next([busy.clone(), busy.clone(), busy]);
+    rig.controller.last_refresh = None;
+    rig.send(Event::Refresh);
+    assert_eq!(rig.current(), ["DisplayPort 1"]);
+    assert_eq!(rig.controller.model().error, None);
+
+    rig.mock.set_value("A", 0x60, 0x1111);
+    rig.controller.last_refresh = None;
+    rig.send(Event::Refresh);
+    assert_eq!(rig.current(), ["DisplayPort 1"]);
+
+    // Once the write is no longer fresh, what the display says counts again.
+    rig.controller.age_knowledge();
+    rig.send(Event::Refresh);
+    assert_eq!(rig.current(), ["HDMI 1"]);
+}
+
+#[test]
+fn a_failed_refresh_keeps_what_was_known() {
+    let mut rig = Rig::new(Config::default(), None);
+    rig.send(Event::Refresh);
+    rig.controller.age_knowledge();
+    let io = Error::Io { op: "test", code: 1 };
+    rig.mock.fail_next([io.clone(), io.clone(), io]);
+    rig.send(Event::Refresh);
+    assert_eq!(rig.current(), ["HDMI 1"]);
+    assert_eq!(rig.controller.model().error, None);
+}
+
+#[test]
+fn toggle_goes_by_the_last_known_input_if_the_display_does_not_answer() {
+    let mut rig = Rig::new(Config::default(), None);
+    rig.send(Event::Refresh);
+    rig.controller.age_knowledge();
+    let io = Error::Io { op: "test", code: 1 };
+    rig.mock.fail_next([io.clone(), io.clone(), io]);
+    rig.send(hotkey());
+    assert_eq!(rig.writes(), [(0x60, 15)]);
+    assert_eq!(rig.controller.model().error, None);
+}
+
+#[test]
+fn toggle_reports_a_display_that_never_answered() {
+    let mut rig = Rig::new(Config::default(), None);
+    let io = Error::Io { op: "test", code: 1 };
+    rig.mock.fail_next([io.clone(), io.clone(), io]);
+    rig.send(hotkey());
+    assert!(rig.writes().is_empty());
+    let error = rig.controller.model().error.unwrap();
+    assert!(error.starts_with("Could not read the current input of A"), "{error}");
 }
 
 #[test]
@@ -298,6 +438,167 @@ fn a_display_that_disappears_leaves_the_menu() {
     rig.controller.last_refresh = None;
     rig.send(Event::Refresh);
     assert_eq!(rig.controller.model(), MenuModel::default());
+}
+
+#[test]
+fn several_displays_are_left_alone_until_one_is_chosen() {
+    let mut rig = Rig::three(Config::default());
+    rig.send(Event::Refresh);
+    rig.send(hotkey());
+    rig.send(select("BENQ", 17));
+
+    let model = rig.controller.model();
+    assert!(model.needs_choice);
+    assert!(model.displays.is_empty());
+    let available: Vec<&str> = model.available.iter().map(|(id, _)| id.0.as_str()).collect();
+    assert_eq!(available, ["HP", "BENQ", "DELL"]);
+    assert_eq!(model.error.as_deref(), Some("Choose the display to control…"));
+    // Not one command reached any of them, the stray menu click included.
+    assert!(rig.touched().is_empty());
+}
+
+#[test]
+fn only_the_chosen_display_is_read_and_switched() {
+    let mut rig = Rig::three(Config::default());
+    rig.control(&["DELL"]);
+
+    let model = rig.controller.model();
+    assert!(!model.needs_choice);
+    assert_eq!(model.displays.len(), 1);
+    assert_eq!(model.displays[0].id.0, "DELL");
+    assert_eq!(model.available.len(), 3);
+    assert_eq!(rig.current(), ["HDMI 1"]);
+
+    rig.send(hotkey());
+    assert_eq!(rig.switches(), [("DELL".to_string(), 15)]);
+    rig.controller.last_refresh = None;
+    rig.send(Event::Refresh);
+    assert_eq!(rig.touched(), ["DELL"]);
+}
+
+#[test]
+fn a_hotkey_without_a_display_acts_on_every_controlled_display() {
+    let mut rig = Rig::three(binding(None, Action::Switch { input: 17 }));
+    rig.control(&["BENQ", "DELL"]);
+    rig.controller.age_knowledge();
+    rig.send(hotkey());
+    let mut switches = rig.switches();
+    switches.sort();
+    assert_eq!(switches, [("BENQ".to_string(), 17), ("DELL".to_string(), 17)]);
+    assert!(!rig.touched().contains(&"HP".to_string()));
+}
+
+#[test]
+fn a_config_whose_hotkey_names_a_display_controls_that_display() {
+    let mut rig = Rig::three(binding(Some("DELL"), Action::Toggle { inputs: vec![15, 17] }));
+    rig.send(Event::Refresh);
+    assert!(!rig.controller.model().needs_choice);
+    rig.send(hotkey());
+    assert_eq!(rig.switches(), [("DELL".to_string(), 15)]);
+    assert_eq!(rig.touched(), ["DELL"]);
+}
+
+#[test]
+fn an_input_the_display_does_not_list_is_still_shown() {
+    // The HP reads 16 but lists only 1, 15 and 17.
+    let mut rig = Rig::three(Config::default());
+    *rig.mock.capabilities.lock().unwrap() = "(vcp(60(01 0F 11)))".into();
+    rig.control(&["HP"]);
+    let inputs = &rig.controller.model().displays[0].inputs;
+    let shown: Vec<(&str, bool)> = inputs.iter().map(|i| (i.name.as_str(), i.current)).collect();
+    assert_eq!(
+        shown,
+        [
+            ("VGA 1", false),
+            ("DisplayPort 1", false),
+            ("HDMI 1", false),
+            ("DisplayPort 2", true)
+        ]
+    );
+    // And a toggle between 15 and 17 does not touch it.
+    rig.send(hotkey());
+    assert!(rig.switches().is_empty());
+}
+
+#[test]
+fn a_configured_input_list_replaces_and_renames_the_displays_own() {
+    let mut rig = Rig::three(binding(None, Action::Toggle { inputs: vec![] }));
+    let entry = |value, name: &str| InputEntry {
+        value,
+        name: name.into(),
+    };
+    let inputs = Some(vec![entry(16, "PC"), entry(17, "Mac mini")]);
+    rig.send(Event::SetConfig {
+        hotkeys: rig.controller.config.hotkeys.clone(),
+        controlled: Some(vec!["HP".into()]),
+        displays: BTreeMap::from([("HP".to_string(), DisplayConfig { inputs })]),
+    });
+
+    let display = &rig.controller.model().displays[0];
+    assert!(display.custom);
+    let shown: Vec<(&str, bool)> = display.inputs.iter().map(|i| (i.name.as_str(), i.current)).collect();
+    assert_eq!(shown, [("PC", true), ("Mac mini", false)]);
+    // What the display itself reports stays available to the settings page.
+    assert_eq!(display.reported.len(), 3);
+
+    // A toggle with no list of its own cycles through the configured inputs.
+    rig.send(hotkey());
+    assert_eq!(rig.switches(), [("HP".to_string(), 17)]);
+    assert_eq!(rig.current(), ["Mac mini"]);
+}
+
+#[test]
+fn capabilities_are_read_one_display_at_a_time() {
+    let mut rig = Rig::three(Config::default());
+    rig.mock.set_delay(Duration::from_millis(20));
+    rig.control(&["HP", "BENQ", "DELL"]);
+    let calls = rig.mock.calls.lock().unwrap();
+    let reads: Vec<_> = calls.iter().filter(|c| c.request == Request::Capabilities).collect();
+    assert_eq!(reads.len(), 3);
+    assert!(reads.windows(2).all(|pair| pair[1].start >= pair[0].end));
+}
+
+#[test]
+fn slow_capabilities_read_does_not_starve_the_first_refresh_or_hotkey() {
+    // Reading capabilities takes about as long as a request may wait. If it
+    // were queued first, the requests behind it would expire unanswered.
+    let mut rig = Rig::new(Config::default(), None);
+    rig.send(Event::Refresh);
+    assert_eq!(rig.mock.requests(), [Request::GetVcp(0x60), Request::Capabilities]);
+
+    let mut cold = Rig::new(Config::default(), None);
+    cold.send(hotkey());
+    let set = Request::SetVcp { code: 0x60, value: 15 };
+    assert_eq!(
+        cold.mock.requests(),
+        [Request::GetVcp(0x60), set, Request::Capabilities]
+    );
+    assert!(!cold.controller.model().displays[0].loading);
+}
+
+#[test]
+fn edited_settings_take_effect_at_once() {
+    let mut rig = Rig::new(Config::default(), None);
+    rig.send(Event::Refresh);
+    let set_hotkeys = |hotkeys| Event::SetConfig {
+        hotkeys,
+        controlled: Some(vec!["A".into()]),
+        displays: BTreeMap::new(),
+    };
+    rig.send(set_hotkeys(binding(None, Action::Switch { input: 27 }).hotkeys));
+    rig.send(hotkey());
+    assert_eq!(rig.writes(), [(0x60, 27)]);
+
+    // A press for a binding that no longer exists does nothing.
+    rig.send(set_hotkeys(Vec::new()));
+    rig.send(hotkey());
+    assert_eq!(rig.writes(), [(0x60, 27)]);
+
+    // A display that is no longer controlled leaves the menu.
+    rig.control(&[]);
+    assert!(rig.controller.model().displays.is_empty());
+    rig.send(select("A", 15));
+    assert_eq!(rig.writes(), [(0x60, 27)]);
 }
 
 #[test]
@@ -338,47 +639,6 @@ fn startup_problems_are_shown() {
 }
 
 #[test]
-fn next_input_wraps_and_handles_unknown_current() {
-    assert_eq!(next_input(&[15, 17], 17), Some(15));
-    assert_eq!(next_input(&[15, 17], 15), Some(17));
-    assert_eq!(next_input(&[15, 17], 27), Some(15));
-    assert_eq!(next_input(&[15], 15), Some(15));
-    assert_eq!(next_input(&[], 15), None);
-}
-
-#[test]
-fn debouncer_ignores_rapid_repeats_per_binding() {
-    let mut debouncer = Debouncer::new(Duration::from_millis(300), 2);
-    let t0 = Instant::now();
-    assert!(debouncer.accept(0, t0));
-    assert!(!debouncer.accept(0, t0 + Duration::from_millis(299)));
-    assert!(debouncer.accept(1, t0 + Duration::from_millis(10)));
-    assert!(debouncer.accept(0, t0 + Duration::from_millis(300)));
-    // The window restarts from the last accepted press, not from ignored ones.
-    assert!(!debouncer.accept(0, t0 + Duration::from_millis(500)));
-    assert!(!debouncer.accept(7, t0));
-}
-
-#[test]
-fn slow_capabilities_read_does_not_starve_the_first_refresh_or_hotkey() {
-    // Reading capabilities takes about as long as a request may wait. If it
-    // were queued first, the requests behind it would expire unanswered.
-    let mut rig = Rig::new(Config::default(), None);
-    rig.send(Event::Refresh);
-    let requests = rig.mock.requests();
-    assert_eq!(requests, [Request::GetVcp(0x60), Request::Capabilities]);
-
-    let mut cold = Rig::new(Config::default(), None);
-    cold.send(hotkey());
-    let set = Request::SetVcp { code: 0x60, value: 15 };
-    assert_eq!(
-        cold.mock.requests(),
-        [Request::GetVcp(0x60), set, Request::Capabilities]
-    );
-    assert!(!cold.controller.model().displays[0].loading);
-}
-
-#[test]
 fn errors_follow_the_chosen_language() {
     let (tx, _rx) = mpsc::channel();
     let ui = Box::new(Recorder(Arc::default()));
@@ -397,21 +657,25 @@ fn errors_follow_the_chosen_language() {
 }
 
 #[test]
-fn edited_hotkeys_take_effect_at_once() {
-    let mut rig = Rig::new(Config::default(), None);
-    rig.send(Event::Refresh);
-    rig.send(Event::SetHotkeys(vec![Hotkey {
-        shortcut: "x".into(),
-        display: None,
-        action: Action::Switch { input: 27 },
-    }]));
-    rig.send(hotkey());
-    assert_eq!(rig.writes(), [(0x60, 27)]);
+fn next_input_wraps_and_stays_inside_the_cycle() {
+    assert_eq!(next_input(&[15, 17], 17), Some(15));
+    assert_eq!(next_input(&[15, 17], 15), Some(17));
+    assert_eq!(next_input(&[15, 17], 27), None);
+    assert_eq!(next_input(&[15], 15), Some(15));
+    assert_eq!(next_input(&[], 15), None);
+}
 
-    // A press for a binding that no longer exists does nothing.
-    rig.send(Event::SetHotkeys(Vec::new()));
-    rig.send(hotkey());
-    assert_eq!(rig.writes(), [(0x60, 27)]);
+#[test]
+fn debouncer_ignores_rapid_repeats_per_binding() {
+    let mut debouncer = Debouncer::new(Duration::from_millis(300), 2);
+    let t0 = Instant::now();
+    assert!(debouncer.accept(0, t0));
+    assert!(!debouncer.accept(0, t0 + Duration::from_millis(299)));
+    assert!(debouncer.accept(1, t0 + Duration::from_millis(10)));
+    assert!(debouncer.accept(0, t0 + Duration::from_millis(300)));
+    // The window restarts from the last accepted press, not from ignored ones.
+    assert!(!debouncer.accept(0, t0 + Duration::from_millis(500)));
+    assert!(!debouncer.accept(7, t0));
 }
 
 #[test]

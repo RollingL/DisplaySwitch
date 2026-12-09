@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 use ddc_core::DisplayId;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Wry};
 
 use crate::controller::{Event, MenuModel, Ui};
@@ -17,17 +17,21 @@ const TRAY_ID: &str = "main";
 const QUIT_ID: &str = "quit";
 const CONFIG_ID: &str = "config";
 const SETTINGS_ID: &str = "settings";
+const CHOOSE_ID: &str = "choose";
 const INPUT_PREFIX: &str = "input|";
 
 pub fn create(app: &AppHandle, lang: Lang, tx: Sender<Event>, config_path: PathBuf) -> tauri::Result<()> {
     let menu = build_menu(app, lang, None)?;
     // macOS tints a template image to suit the menu bar. Elsewhere the tray
-    // can be dark or light, so use the coloured app icon.
+    // can be dark or light, so the icon carries its own colour.
     #[cfg(target_os = "macos")]
     let builder =
         TrayIconBuilder::with_id(TRAY_ID).icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?);
     #[cfg(not(target_os = "macos"))]
-    let builder = TrayIconBuilder::with_id(TRAY_ID).icon(Image::from_bytes(include_bytes!("../icons/32x32.png"))?);
+    let builder = {
+        let scale = app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor());
+        TrayIconBuilder::with_id(TRAY_ID).icon(Image::from_bytes(tray_icon_for_scale(scale))?)
+    };
     let (menu_tx, tray_tx) = (tx.clone(), tx);
     builder
         .tooltip("DisplaySwitch")
@@ -38,7 +42,7 @@ pub fn create(app: &AppHandle, lang: Lang, tx: Sender<Event>, config_path: PathB
             if id == QUIT_ID {
                 let _ = menu_tx.send(Event::Shutdown);
                 app.exit(0);
-            } else if id == SETTINGS_ID {
+            } else if id == SETTINGS_ID || id == CHOOSE_ID {
                 crate::settings::open_later(app);
             } else if id == CONFIG_ID {
                 open_in_default_app(&config_path);
@@ -47,9 +51,21 @@ pub fn create(app: &AppHandle, lang: Lang, tx: Sender<Event>, config_path: PathB
             }
         })
         .on_tray_icon_event(move |_tray, event| {
-            // The pointer reaching the icon, or pressing it, means the menu is
-            // about to be looked at: bring it up to date. This replaces polling.
-            if matches!(event, TrayIconEvent::Enter { .. } | TrayIconEvent::Click { .. }) {
+            // Pressing the icon means the menu is about to be looked at:
+            // bring it up to date. This replaces polling. Pointer movement
+            // is not a reason to read the displays: on Windows it reports
+            // constantly while the pointer is anywhere over the tray icon.
+            let pressed = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button_state: MouseButtonState::Down,
+                    ..
+                }
+            );
+            // On macOS the pointer reaching the icon is reported once, early
+            // enough for the menu to be fresh by the time it opens.
+            let arrived = cfg!(target_os = "macos") && matches!(event, TrayIconEvent::Enter { .. });
+            if pressed || arrived {
                 let _ = tray_tx.send(Event::Refresh);
             }
         })
@@ -109,7 +125,18 @@ fn build_menu(app: &AppHandle, lang: Lang, model: Option<&MenuModel>) -> tauri::
             }
             menu.append(&separator()?)?;
         }
-        if model.displays.is_empty() && model.error.is_none() {
+        if model.needs_choice {
+            // Several displays and none chosen: nothing is touched until
+            // the user says which to control.
+            menu.append(&MenuItem::with_id(
+                app,
+                CHOOSE_ID,
+                lang.choose_displays(),
+                true,
+                None::<&str>,
+            )?)?;
+            menu.append(&separator()?)?;
+        } else if model.displays.is_empty() && model.error.is_none() {
             menu.append(&label(lang.no_display_found())?)?;
             menu.append(&separator()?)?;
         }
@@ -132,6 +159,23 @@ fn build_menu(app: &AppHandle, lang: Lang, model: Option<&MenuModel>) -> tauri::
 
 fn settings_item(app: &AppHandle, lang: Lang) -> tauri::Result<MenuItem<Wry>> {
     MenuItem::with_id(app, SETTINGS_ID, lang.settings(), true, None::<&str>)
+}
+
+/// The tray icon drawn for the size the system shows it at. A tray icon is
+/// 16 points; handing over the right pixel size keeps it sharp, where a
+/// larger one scaled down by the system comes out soft.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn tray_icon_for_scale(scale: f64) -> &'static [u8] {
+    const ICONS: [(u32, &[u8]); 5] = [
+        (16, include_bytes!("../icons/tray-windows/tray-16.png")),
+        (20, include_bytes!("../icons/tray-windows/tray-20.png")),
+        (24, include_bytes!("../icons/tray-windows/tray-24.png")),
+        (32, include_bytes!("../icons/tray-windows/tray-32.png")),
+        (48, include_bytes!("../icons/tray-windows/tray-48.png")),
+    ];
+    let wanted = (16.0 * scale).round() as u32;
+    let fitting = ICONS.iter().find(|(size, _)| *size >= wanted);
+    fitting.unwrap_or(&ICONS[ICONS.len() - 1]).1
 }
 
 fn input_id(display: &DisplayId, input: u8) -> String {
@@ -158,6 +202,21 @@ fn open_in_default_app(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_icon_matches_the_display_scale() {
+        let size = |scale: f64| {
+            let png = tray_icon_for_scale(scale);
+            u32::from_be_bytes([png[16], png[17], png[18], png[19]])
+        };
+        assert_eq!(size(1.0), 16);
+        assert_eq!(size(1.25), 20);
+        assert_eq!(size(1.5), 24);
+        assert_eq!(size(1.75), 32);
+        assert_eq!(size(2.0), 32);
+        assert_eq!(size(3.0), 48);
+        assert_eq!(size(4.0), 48);
+    }
 
     #[test]
     fn input_ids_round_trip() {

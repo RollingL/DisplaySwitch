@@ -2,9 +2,11 @@ use std::fmt;
 
 use crate::Error;
 
-/// Stable identity of a physical display, derived from its EDID
-/// (`MFG-PRODUCT-SERIAL`, e.g. `DEL-427A-0012ABCD`), so it survives reboots and
-/// means the same thing on every platform.
+/// Stable identity of a display as seen on one cable, derived from its EDID
+/// (`MFG-PRODUCT-SERIAL`, e.g. `DEL-427A-0012ABCD`). It survives reboots and
+/// is built the same way on every platform, but a display can present a
+/// different product code on each of its inputs, so two computers sharing a
+/// display may know it by different ids.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DisplayId(pub String);
 

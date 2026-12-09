@@ -18,6 +18,8 @@ pub enum Problem {
     Duplicate(usize),
     /// Toggling needs at least two inputs (or none, meaning all of them).
     ToggleNeedsTwo,
+    /// The hotkey names a display that is not among the controlled ones.
+    NotControlled,
 }
 
 impl Problem {
@@ -28,13 +30,15 @@ impl Problem {
             Problem::NoModifier => lang.hotkey_no_modifier().into(),
             Problem::Duplicate(first) => lang.hotkey_duplicate(first + 1),
             Problem::ToggleNeedsTwo => lang.toggle_needs_two().into(),
+            Problem::NotControlled => lang.hotkey_display_not_controlled().into(),
         }
     }
 }
 
 /// Checks every binding. Returns the parsed shortcuts, index for index, or
-/// what is wrong with which binding.
-pub fn validate(hotkeys: &[Hotkey]) -> Result<Vec<Shortcut>, Vec<(usize, Problem)>> {
+/// what is wrong with which binding. `controlled` is the ids of the displays
+/// a hotkey may name.
+pub fn validate(hotkeys: &[Hotkey], controlled: &[String]) -> Result<Vec<Shortcut>, Vec<(usize, Problem)>> {
     let mut shortcuts: Vec<Option<Shortcut>> = Vec::new();
     let mut problems = Vec::new();
     for (index, hotkey) in hotkeys.iter().enumerate() {
@@ -65,6 +69,9 @@ pub fn validate(hotkeys: &[Hotkey]) -> Result<Vec<Shortcut>, Vec<(usize, Problem
         };
         if matches!(&hotkey.action, Action::Toggle { inputs } if inputs.len() == 1) {
             problems.push((index, Problem::ToggleNeedsTwo));
+        }
+        if hotkey.display.as_ref().is_some_and(|id| !controlled.contains(id)) {
+            problems.push((index, Problem::NotControlled));
         }
         shortcuts.push(parsed);
     }
@@ -179,7 +186,7 @@ mod tests {
                 action: Action::Switch { input: 27 },
             },
         ];
-        let shortcuts = validate(&hotkeys).unwrap();
+        let shortcuts = validate(&hotkeys, &["A".to_string()]).unwrap();
         assert_eq!(shortcuts.len(), 3);
         assert_eq!(shortcuts[0], shortcut("Control+Alt+Super+I"));
     }
@@ -196,7 +203,7 @@ mod tests {
             toggle("Control+Alt+K", &[15]),
         ];
         assert_eq!(
-            validate(&hotkeys).unwrap_err(),
+            validate(&hotkeys, &[]).unwrap_err(),
             [
                 (1, Problem::Empty),
                 (2, Problem::NoModifier),
@@ -215,11 +222,27 @@ mod tests {
             Problem::NoModifier,
             Problem::Duplicate(0),
             Problem::ToggleNeedsTwo,
+            Problem::NotControlled,
         ] {
             assert!(!problem.message(Lang::En).is_empty());
             assert_ne!(problem.message(Lang::En), problem.message(Lang::Zh));
         }
         assert!(Problem::Duplicate(0).message(Lang::En).contains('1'));
+    }
+
+    #[test]
+    fn a_hotkey_may_only_name_a_controlled_display() {
+        let any = toggle("Control+Alt+I", &[15, 17]);
+        let mut named = any.clone();
+        named.display = Some("DELL".into());
+        let controlled = ["DELL".to_string()];
+        assert!(validate(std::slice::from_ref(&any), &controlled).is_ok());
+        assert!(validate(std::slice::from_ref(&any), &[]).is_ok());
+        assert!(validate(std::slice::from_ref(&named), &controlled).is_ok());
+        assert_eq!(
+            validate(&[named], &["HP".to_string()]).unwrap_err(),
+            [(0, Problem::NotControlled)]
+        );
     }
 
     #[test]

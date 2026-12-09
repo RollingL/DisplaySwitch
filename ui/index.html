@@ -9,38 +9,51 @@
   </head>
   <body>
     <main>
-      <header>
-        <h1 data-text="hotkeys"></h1>
-        <p class="hint" data-text="intro"></p>
-      </header>
+      <div id="scroll">
+        <section>
+          <h1 data-text="displays"></h1>
+          <p class="hint" data-text="displaysIntro"></p>
+          <p id="choose" class="notice" hidden data-text="choose"></p>
+          <ul id="available"></ul>
+          <p id="none" class="hint" hidden data-text="noDisplays"></p>
+        </section>
 
-      <ol id="rows" aria-live="polite"></ol>
-      <p id="empty" class="hint" hidden data-text="empty"></p>
+        <section id="inputs-section" hidden>
+          <h1 data-text="inputsTitle"></h1>
+          <p class="hint" data-text="inputsIntro"></p>
+          <div id="input-lists"></div>
+        </section>
+
+        <section>
+          <h1 data-text="hotkeys"></h1>
+          <p class="hint" data-text="intro"></p>
+          <ol id="rows" aria-live="polite"></ol>
+          <p id="empty" class="hint" hidden data-text="empty"></p>
+          <div class="actions">
+            <button type="button" id="add" data-text="add"></button>
+            <button type="button" id="reset" data-text="reset"></button>
+          </div>
+        </section>
+      </div>
 
       <footer>
-        <div class="actions">
-          <button type="button" id="add" data-text="add"></button>
-          <button type="button" id="reset" data-text="reset"></button>
-        </div>
-        <div class="actions">
-          <span id="status" role="status"></span>
-          <button type="button" id="save" class="primary" data-text="save"></button>
-        </div>
+        <span id="status" role="status"></span>
+        <button type="button" id="save" class="primary" data-text="save"></button>
       </footer>
     </main>
 
     <template id="row">
-      <li class="row">
+      <li class="row card numbered">
         <div class="line">
           <button type="button" class="recorder" aria-live="polite"></button>
           <select class="action" data-label="action">
             <option value="toggle" data-text="actionToggle"></option>
             <option value="switch" data-text="actionSwitch"></option>
           </select>
-          <button type="button" class="remove" data-text="remove"></button>
+          <button type="button" class="remove danger" data-text="remove"></button>
         </div>
         <div class="line">
-          <label class="field">
+          <label class="field display-field">
             <span data-text="display"></span>
             <select class="display"></select>
           </label>
@@ -55,6 +68,30 @@
         </div>
         <p class="error" role="alert" hidden></p>
       </li>
+    </template>
+
+    <template id="input-list">
+      <div class="card input-list">
+        <div class="line head">
+          <strong class="name"></strong>
+          <span class="hint custom-note" data-text="customNote" hidden></span>
+        </div>
+        <p class="hint pending" data-text="pending" hidden></p>
+        <table>
+          <thead>
+            <tr>
+              <th data-text="inputName"></th>
+              <th data-text="inputNumber"></th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <div class="actions">
+          <button type="button" class="add-input" data-text="addInput"></button>
+          <button type="button" class="restore" data-text="restore"></button>
+        </div>
+      </div>
     </template>
 
     <script src="settings.js"></script>

@@ -10,6 +10,7 @@ use crate::{DdcBackend, DdcChannel, DisplayId, DisplayInfo, Error, Request, VcpV
 
 #[derive(Debug, Clone)]
 pub struct Call {
+    pub display: DisplayId,
     pub request: Request,
     pub start: Instant,
     pub end: Instant,
@@ -34,9 +35,12 @@ pub struct MockState {
     pub delay: Mutex<Duration>,
     /// Errors handed out to the next commands, one each, before they succeed again.
     pub failures: Mutex<VecDeque<Error>>,
+    /// What every display reads for a VCP code, unless it has its own value.
     pub values: Mutex<HashMap<u8, u16>>,
+    /// Per-display values. A write lands here as well as in `values`.
+    pub display_values: Mutex<HashMap<(DisplayId, u8), u16>>,
     pub capabilities: Mutex<String>,
-    /// Every command that reached the display, failed ones included.
+    /// Every command that reached a display, failed ones included.
     pub calls: Mutex<Vec<Call>>,
     pub opens: AtomicUsize,
     active: AtomicUsize,
@@ -68,6 +72,14 @@ impl Mock {
         self.failures.lock().unwrap().extend(errors);
     }
 
+    /// Makes one display read `value` for a VCP code.
+    pub fn set_value(&self, display: &str, code: u8, value: u16) {
+        self.display_values
+            .lock()
+            .unwrap()
+            .insert((DisplayId(display.into()), code), value);
+    }
+
     pub fn requests(&self) -> Vec<Request> {
         self.calls.lock().unwrap().iter().map(|c| c.request).collect()
     }
@@ -85,12 +97,14 @@ impl DdcBackend for Mock {
         self.opens.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(MockChannel {
             mock: self.state.clone(),
+            id: id.clone(),
         }))
     }
 }
 
 struct MockChannel {
     mock: Arc<MockState>,
+    id: DisplayId,
 }
 
 impl MockChannel {
@@ -104,6 +118,7 @@ impl MockChannel {
         let failure = mock.failures.lock().unwrap().pop_front();
         mock.active.fetch_sub(1, Ordering::SeqCst);
         mock.calls.lock().unwrap().push(Call {
+            display: self.id.clone(),
             request,
             start,
             end: Instant::now(),
@@ -115,9 +130,16 @@ impl MockChannel {
 impl DdcChannel for MockChannel {
     fn get_vcp(&mut self, code: u8) -> Result<VcpValue, Error> {
         self.command(Request::GetVcp(code))?;
-        let current = self.mock.values.lock().unwrap().get(&code).copied().unwrap_or(0);
+        let own = self
+            .mock
+            .display_values
+            .lock()
+            .unwrap()
+            .get(&(self.id.clone(), code))
+            .copied();
+        let shared = self.mock.values.lock().unwrap().get(&code).copied();
         Ok(VcpValue {
-            current,
+            current: own.or(shared).unwrap_or(0),
             maximum: 0xFFFF,
         })
     }
@@ -125,6 +147,11 @@ impl DdcChannel for MockChannel {
     fn set_vcp(&mut self, code: u8, value: u16) -> Result<(), Error> {
         self.command(Request::SetVcp { code, value })?;
         self.mock.values.lock().unwrap().insert(code, value);
+        self.mock
+            .display_values
+            .lock()
+            .unwrap()
+            .insert((self.id.clone(), code), value);
         Ok(())
     }
 

@@ -22,8 +22,10 @@ const USAGE: &str = "\
 displayswitch-probe [选项]
 
   （无选项）            只读诊断：不会改变显示器的任何设置
-  --switch-test [N]     切换测试：把输入源切到 N（默认 17 = HDMI 1），
-                        等 15 秒后切回原来的输入源
+  --switch-test [N]     切换测试：只对一台显示器，把输入源切到 N（默认 17 =
+                        HDMI 1），等 15 秒后切回原来的输入源。有多台显示器时
+                        会先让你选择是哪一台
+  --display <ID>        切换测试针对的显示器 ID（省略则在窗口里选择）
   --log <文件>          日志文件路径（默认：程序所在文件夹的 probe-log.txt）
   --no-pause            结束时不等待按回车
   --help                显示本说明";
@@ -31,9 +33,13 @@ displayswitch-probe [选项]
 const SWITCH_WAIT: Duration = Duration::from_secs(15);
 const SWITCH_BACK_ATTEMPTS: u32 = 6;
 const SWITCH_BACK_GAP: Duration = Duration::from_secs(2);
+const READ_BACK_WAIT: Duration = Duration::from_secs(2);
+const READ_BACK_ATTEMPTS: u32 = 5;
+const READ_BACK_GAP: Duration = Duration::from_secs(1);
 
 struct Options {
     switch_to: Option<u8>,
+    display: Option<String>,
     log: PathBuf,
     pause: bool,
 }
@@ -45,6 +51,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         .unwrap_or_else(|| PathBuf::from("probe-log.txt"));
     let mut options = Options {
         switch_to: None,
+        display: None,
         log: default_log,
         pause: true,
     };
@@ -53,6 +60,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         match arg.as_str() {
             "--help" | "-h" | "/?" => return Ok(None),
             "--no-pause" => options.pause = false,
+            "--display" => options.display = Some(args.next().ok_or("--display 后面需要显示器 ID")?),
             "--log" => options.log = PathBuf::from(args.next().ok_or("--log 后面需要文件路径")?),
             "--switch-test" => {
                 let target = match args.peek().filter(|next| !next.starts_with("--")) {
@@ -107,6 +115,20 @@ fn command_output(program: &str, args: &[&str]) -> String {
     }
 }
 
+/// The version number out of `cmd /c ver`. Its other words are in the
+/// system's own code page, which is not UTF-8 on, for example, a Chinese
+/// Windows, so only the ASCII number is kept.
+fn windows_version(ver_output: &[u8]) -> String {
+    let text: String = ver_output
+        .iter()
+        .map(|b| if b.is_ascii() { *b as char } else { ' ' })
+        .collect();
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find(|word| word.matches('.').count() >= 2)
+        .unwrap_or("?")
+        .to_string()
+}
+
 fn system_description() -> Vec<String> {
     let mut lines = vec![format!(
         "系统类型: {} / {}",
@@ -114,7 +136,11 @@ fn system_description() -> Vec<String> {
         std::env::consts::ARCH
     )];
     if cfg!(windows) {
-        lines.push(format!("系统版本: {}", command_output("cmd", &["/c", "ver"])));
+        let version = match Command::new("cmd").args(["/c", "ver"]).output() {
+            Ok(output) => windows_version(&output.stdout),
+            Err(error) => format!("(无法运行 ver: {error})"),
+        };
+        lines.push(format!("系统版本: Windows {version}"));
     } else if cfg!(target_os = "macos") {
         lines.push(format!(
             "系统版本: macOS {}",
@@ -245,9 +271,76 @@ fn set_input(channel: &mut dyn DdcChannel, input: u8) -> (Result<(), ddc_core::E
     timed(|| channel.set_vcp(VCP_INPUT_SOURCE, input as u16))
 }
 
-/// Switches a display away and back. This is the only code that writes.
+/// Reads the input back after a write and compares it with what was
+/// written. A display that is changing input does not answer for a couple of
+/// seconds, so this waits and then tries several times. Anything other than
+/// reading the expected input counts as a problem.
+fn read_back(report: &mut Report, backend: &dyn DdcBackend, display: &DisplayInfo, expected: u8) {
+    sleep(READ_BACK_WAIT);
+    let mut last_error = None;
+    for attempt in 1..=READ_BACK_ATTEMPTS {
+        let (result, took) = timed(|| backend.open(&display.id).and_then(|mut c| c.get_vcp(VCP_INPUT_SOURCE)));
+        match result {
+            Ok(value) if input_value(value) == expected => {
+                report.line(format!(
+                    "  回读 第{attempt}次: 原始值 {:#06x} -> {}，与写入一致，耗时 {took:.1?}",
+                    value.current,
+                    describe_input(input_value(value))
+                ));
+                return;
+            }
+            Ok(value) => {
+                report.line(format!(
+                    "  回读 第{attempt}次: 原始值 {:#06x} -> {}，与写入的 {} 不一致，耗时 {took:.1?}",
+                    value.current,
+                    describe_input(input_value(value)),
+                    describe_input(expected)
+                ));
+                last_error = Some(format!("读到的是 {}", describe_input(input_value(value))));
+            }
+            Err(error) => {
+                report.line(format!("  回读 第{attempt}次: 读取失败，耗时 {took:.1?}: {error}"));
+                last_error = Some(format!("读取失败: {error}"));
+            }
+        }
+        sleep(READ_BACK_GAP);
+    }
+    report.problem(format!(
+        "!!! 写入 {} 后回读不符（{}）。请看屏幕上实际显示的是哪个输入源，并记下来。",
+        describe_input(expected),
+        last_error.unwrap_or_default()
+    ));
+}
+
+/// Asks which display to test when there are several. `None` if the answer
+/// is not one of them.
+fn choose_display(report: &mut Report, displays: &[DisplayInfo], currents: &[Option<u8>]) -> Option<usize> {
+    report.line("  有多台显示器，切换测试只针对一台。");
+    for (index, (display, current)) in displays.iter().zip(currents).enumerate() {
+        let current = current.map_or_else(|| "读不到".to_string(), describe_input);
+        report.line(format!(
+            "    {}. {}  [{}]  当前: {current}",
+            index + 1,
+            display.name,
+            display.id
+        ));
+    }
+    print!("  请输入要测试的显示器编号，然后按回车（直接按回车 = 不做切换测试）: ");
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    let _ = io::stdin().read_line(&mut answer);
+    let chosen = answer
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=displays.len()).contains(n));
+    report.line(format!("  选择: {:?}", answer.trim()));
+    chosen.map(|n| n - 1)
+}
+
+/// Switches one display away and back. This is the only code that writes.
 fn switch_test(report: &mut Report, backend: &dyn DdcBackend, display: &DisplayInfo, original: Option<u8>, to: u8) {
-    report.section(&format!("切换测试: {}", display.name));
+    report.section(&format!("切换测试: {}  [{}]", display.name, display.id));
     let (away, back) = match original {
         // Already on the target: go to DisplayPort 1 and come back instead.
         Some(current) if current == to => (15, current),
@@ -282,8 +375,10 @@ fn switch_test(report: &mut Report, backend: &dyn DdcBackend, display: &DisplayI
             return;
         }
     }
+    read_back(report, backend, display, away);
 
-    for remaining in (1..=SWITCH_WAIT.as_secs()).rev() {
+    let waited = READ_BACK_WAIT.as_secs();
+    for remaining in (1..=SWITCH_WAIT.as_secs().saturating_sub(waited)).rev() {
         if remaining % 5 == 0 {
             report.line(format!("  等待中，还有 {remaining} 秒…"));
         }
@@ -308,16 +403,8 @@ fn switch_test(report: &mut Report, backend: &dyn DdcBackend, display: &DisplayI
                 match result {
                     Ok(()) => {
                         report.line(format!("  切回 {}: 命令已发出，耗时 {took:.1?}", describe_input(back)));
-                        sleep(Duration::from_secs(3));
-                        let (value, took) = timed(|| channel.get_vcp(VCP_INPUT_SOURCE));
-                        match value {
-                            Ok(value) => report.line(format!(
-                                "  切回后读到: 原始值 {:#06x} -> {}，耗时 {took:.1?}",
-                                value.current,
-                                describe_input(input_value(value))
-                            )),
-                            Err(error) => report.line(format!("  切回后读取失败（命令可能仍然生效）: {error}")),
-                        }
+                        drop(channel);
+                        read_back(report, backend, display, back);
                         return;
                     }
                     Err(error) => report.line(format!("  切回 第{attempt}次: 写入失败，耗时 {took:.1?}: {error}")),
@@ -327,7 +414,7 @@ fn switch_test(report: &mut Report, backend: &dyn DdcBackend, display: &DisplayI
         }
         sleep(SWITCH_BACK_GAP);
     }
-    report.problem("没能从这台电脑切回。请用显示器按键或另一台电脑切回，这是有用的测试结果。");
+    report.problem("!!! 没能从这台电脑切回。请用显示器按键或另一台电脑切回，这是有用的测试结果。");
 }
 
 fn run(options: &Options, report: &mut Report) {
@@ -385,8 +472,27 @@ fn run(options: &Options, report: &mut Report) {
     inspect_through_worker(report, backend.clone(), &displays);
 
     if let Some(to) = options.switch_to {
-        for (display, current) in displays.iter().zip(currents) {
-            switch_test(report, backend.as_ref(), display, current, to);
+        // Exactly one display is ever written to.
+        let chosen = match &options.display {
+            Some(id) => {
+                let found = displays.iter().position(|d| &d.id.0 == id);
+                if found.is_none() {
+                    report.problem(format!("没有找到 ID 为 {id} 的显示器，不做切换测试"));
+                }
+                found
+            }
+            None if displays.len() == 1 => Some(0),
+            None => {
+                report.section("切换测试: 选择显示器");
+                let chosen = choose_display(report, &displays, &currents);
+                if chosen.is_none() {
+                    report.line("  没有选择显示器，不做切换测试。");
+                }
+                chosen
+            }
+        };
+        if let Some(index) = chosen {
+            switch_test(report, backend.as_ref(), &displays[index], currents[index], to);
         }
     }
 }
@@ -425,5 +531,22 @@ fn main() {
     if options.pause {
         println!("\n按回车键关闭窗口…");
         let _ = io::stdin().read_line(&mut String::new());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_survives_a_non_utf8_code_page() {
+        // "Microsoft Windows [版本 10.0.26200.9974]" as a GBK console prints it.
+        let gbk = b"\r\nMicrosoft Windows [\xb0\xe6\xb1\xbe 10.0.26200.9974]\r\n";
+        assert_eq!(windows_version(gbk), "10.0.26200.9974");
+        assert_eq!(
+            windows_version(b"Microsoft Windows [Version 10.0.26100.33828]"),
+            "10.0.26100.33828"
+        );
+        assert_eq!(windows_version(b""), "?");
     }
 }

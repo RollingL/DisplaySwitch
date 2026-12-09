@@ -70,6 +70,33 @@ impl Lang {
         }
     }
 
+    pub fn choose_displays(self) -> &'static str {
+        self.pick("Choose the display to control…", "请选择要控制的显示器…")
+    }
+
+    pub fn hotkey_display_not_controlled(self) -> &'static str {
+        self.pick(
+            "This hotkey's display is not one of the controlled displays",
+            "这条快捷键指定的显示器不在受控显示器里",
+        )
+    }
+
+    pub fn not_in_cycle(self, display: &str, input: &str) -> String {
+        match self {
+            Lang::En => {
+                format!("{display} is on {input}, which this hotkey does not switch between. Nothing was changed.")
+            }
+            Lang::Zh => format!("{display} 当前在 {input}，不在这条快捷键的切换范围内，没有做任何切换。"),
+        }
+    }
+
+    pub fn input_list_invalid(self, display: &str) -> String {
+        match self {
+            Lang::En => format!("{display}: every input needs a name and a different number from 0 to 255"),
+            Lang::Zh => format!("{display}：每个输入源都要有名称，编号必须是 0 到 255 且互不相同"),
+        }
+    }
+
     pub fn toggle_needs_two(self) -> &'static str {
         self.pick(
             "Choose at least two inputs to switch between, or none for all of them",
@@ -100,13 +127,6 @@ impl Lang {
         match self {
             Lang::En => format!("Could not read the current input of {display}: {error}"),
             Lang::Zh => format!("无法读取 {display} 的当前输入源：{error}"),
-        }
-    }
-
-    pub fn nothing_to_cycle(self, display: &str) -> String {
-        match self {
-            Lang::En => format!("{display}: no inputs to cycle through yet"),
-            Lang::Zh => format!("{display}：还没有可循环切换的输入源"),
         }
     }
 

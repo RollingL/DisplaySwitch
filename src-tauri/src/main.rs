@@ -59,7 +59,7 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             settings::get_settings,
-            settings::save_hotkeys,
+            settings::save_settings,
             settings::set_recording
         ])
         .setup(|app| {

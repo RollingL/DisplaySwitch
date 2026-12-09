@@ -38,14 +38,16 @@ pub fn write(message: Arguments) {
     let Some(log) = log() else {
         return;
     };
-    let line = format!("[{:>9.3}s] {message}", log.started.elapsed().as_secs_f64());
+    // No brackets around the time: a pasted log whose lines start with "["
+    // and end with "]" gets run together by Markdown renderers.
+    let line = format!("{:>9.3}s  {message}", log.started.elapsed().as_secs_f64());
     match &log.file {
         Some(file) => {
             let mut file = file.lock().unwrap_or_else(|p| p.into_inner());
             let _ = writeln!(file, "{line}");
             let _ = file.flush();
         }
-        None => eprintln!("[displayswitch] {line}"),
+        None => eprintln!("displayswitch {line}"),
     }
 }
 

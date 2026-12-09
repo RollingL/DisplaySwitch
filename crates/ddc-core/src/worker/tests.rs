@@ -17,6 +17,7 @@ fn config() -> WorkerConfig {
         max_attempts: 3,
         retry_backoff: 2 * MS,
         min_interval: Duration::ZERO,
+        settle_after_write: Duration::ZERO,
     }
 }
 
@@ -321,4 +322,28 @@ fn start_hook_fires_when_the_request_leaves_the_queue() {
     worker.submit_observed(set(0x62, 2), move || superseding.send("start").unwrap(), |_| {});
     assert!(worker.submit(Request::GetVcp(0x11)).wait().is_ok());
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["start", "done", "start"]);
+}
+
+#[test]
+fn waits_for_the_display_to_settle_after_a_write() {
+    let mock = Mock::with_display("A");
+    let worker = worker(
+        &mock,
+        WorkerConfig {
+            settle_after_write: 80 * MS,
+            ..config()
+        },
+    );
+    let tickets = [
+        worker.submit(Request::GetVcp(0x10)),
+        worker.submit(set(0x60, 15)),
+        worker.submit(Request::GetVcp(0x60)),
+        worker.submit(Request::GetVcp(0x10)),
+    ];
+    tickets.into_iter().for_each(|t| assert!(t.wait().is_ok()));
+    let calls = mock.calls.lock().unwrap();
+    // Nothing waits before the write; the command after it waits; the one after that does not.
+    assert!(calls[1].start - calls[0].end < 40 * MS);
+    assert!(calls[2].start - calls[1].end >= 80 * MS);
+    assert!(calls[3].start - calls[2].end < 40 * MS);
 }
