@@ -4,6 +4,7 @@
 mod config;
 mod controller;
 mod dry_run;
+mod i18n;
 mod tray;
 
 use std::sync::mpsc::{self, Sender};
@@ -16,6 +17,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use config::Config;
 use controller::{Controller, Debouncer, Event};
+use i18n::Lang;
 
 /// Diagnostics on stderr: always in debug builds, and in release builds when
 /// `DISPLAYSWITCH_DEBUG` is set.
@@ -46,7 +48,7 @@ fn ddc_manager() -> Result<Manager, ddc_core::Error> {
 
 /// Registers the configured hotkeys. Pressing one only timestamps the press
 /// and passes it to the controller thread; no DDC happens on this thread.
-fn register_hotkeys(app: &tauri::AppHandle, config: &Config, tx: &Sender<Event>) -> Vec<String> {
+fn register_hotkeys(app: &tauri::AppHandle, config: &Config, lang: Lang, tx: &Sender<Event>) -> Vec<String> {
     let debouncer = Arc::new(Mutex::new(Debouncer::new(
         Duration::from_millis(config.debounce_ms),
         config.hotkeys.len(),
@@ -56,7 +58,7 @@ fn register_hotkeys(app: &tauri::AppHandle, config: &Config, tx: &Sender<Event>)
         let shortcut: Shortcut = match hotkey.shortcut.parse() {
             Ok(shortcut) => shortcut,
             Err(e) => {
-                problems.push(format!("Hotkey \"{}\" is not valid: {e}", hotkey.shortcut));
+                problems.push(lang.hotkey_invalid(&hotkey.shortcut, e));
                 continue;
             }
         };
@@ -74,7 +76,7 @@ fn register_hotkeys(app: &tauri::AppHandle, config: &Config, tx: &Sender<Event>)
                 }
             });
         if let Err(e) = registered {
-            problems.push(format!("Hotkey \"{}\" could not be registered: {e}", hotkey.shortcut));
+            problems.push(lang.hotkey_unavailable(&hotkey.shortcut, e));
         }
     }
     problems
@@ -91,25 +93,27 @@ fn main() {
             let handle = app.handle().clone();
             let config_path = app.path().app_config_dir()?.join("config.json");
             let cache_path = app.path().app_cache_dir()?.join("capabilities.json");
-            let (config, config_problem) = Config::load_or_create(&config_path);
+            let lang = Lang::system();
+            let (config, config_problem) = Config::load_or_create(&config_path, lang);
             debug!("config: {}", config_path.display());
 
             let (tx, rx) = mpsc::channel();
             let mut problems: Vec<String> = config_problem.into_iter().collect();
-            problems.extend(register_hotkeys(&handle, &config, &tx));
+            problems.extend(register_hotkeys(&handle, &config, lang, &tx));
             let startup_error = (!problems.is_empty()).then(|| problems.join("; "));
 
-            tray::create(&handle, tx.clone(), config_path)?;
+            tray::create(&handle, lang, tx.clone(), config_path)?;
 
             // Creating the manager does not touch the DDC bus. Everything that
             // does runs on the controller thread and the per-display workers.
             let controller = Controller::new(
                 ddc_manager(),
                 config,
+                lang,
                 startup_error,
                 Some(cache_path),
                 tx.clone(),
-                Box::new(tray::TrayUi(handle)),
+                Box::new(tray::TrayUi(handle, lang)),
             );
             std::thread::Builder::new()
                 .name("controller".into())

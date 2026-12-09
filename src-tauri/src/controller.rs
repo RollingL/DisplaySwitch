@@ -18,6 +18,7 @@ use ddc_core::{
 
 use crate::config::{self, Action, Config};
 use crate::debug;
+use crate::i18n::Lang;
 
 /// Opening the menu fires both a hover and a click; one refresh serves both.
 const REFRESH_THROTTLE: Duration = Duration::from_millis(500);
@@ -93,6 +94,7 @@ struct DisplayState {
 pub struct Controller {
     manager: Result<Manager, Error>,
     config: Config,
+    lang: Lang,
     tx: Sender<Event>,
     ui: Box<dyn Ui>,
     cache_path: Option<PathBuf>,
@@ -117,6 +119,7 @@ impl Controller {
     pub fn new(
         manager: Result<Manager, Error>,
         config: Config,
+        lang: Lang,
         startup_error: Option<String>,
         cache_path: Option<PathBuf>,
         tx: Sender<Event>,
@@ -126,6 +129,7 @@ impl Controller {
         Controller {
             manager,
             config,
+            lang,
             tx,
             ui,
             cache_path,
@@ -190,7 +194,7 @@ impl Controller {
                     Err(Error::Superseded) => {}
                     Err(error) => {
                         let input = InputSource::from_value(input).name;
-                        self.fail(format!("Could not switch {name} to {input}: {error}"), &error);
+                        self.fail(self.lang.switch_failed(&name, &input, &error), &error);
                     }
                 }
                 self.flush_capabilities();
@@ -254,8 +258,8 @@ impl Controller {
     fn enumerate(&mut self) -> Vec<DisplayId> {
         self.last_refresh = Some(Instant::now());
         let listed = match &self.manager {
-            Ok(manager) => manager.enumerate().map_err(|e| format!("Cannot list displays: {e}")),
-            Err(error) => Err(format!("DDC/CI is unavailable: {error}")),
+            Ok(manager) => manager.enumerate().map_err(|e| self.lang.list_failed(e)),
+            Err(error) => Err(self.lang.ddc_unavailable(error)),
         };
         let listed = match listed {
             Ok(listed) => listed,
@@ -303,7 +307,11 @@ impl Controller {
         }
         let targets = self.display_ids(hotkey.display.as_deref());
         if targets.is_empty() {
-            self.action_error = Some(self.list_error.clone().unwrap_or_else(|| "No display to switch".into()));
+            self.action_error = Some(
+                self.list_error
+                    .clone()
+                    .unwrap_or_else(|| self.lang.no_display_to_switch().into()),
+            );
             self.flush_capabilities();
             return self.render(false);
         }
@@ -330,7 +338,7 @@ impl Controller {
                     match next_input(cycle, current) {
                         Some(target) => self.switch(&display, target, None),
                         None => {
-                            self.action_error = Some(format!("{name}: no inputs to cycle through yet"));
+                            self.action_error = Some(self.lang.nothing_to_cycle(&name));
                             self.flush_capabilities();
                         }
                     }
@@ -341,7 +349,7 @@ impl Controller {
                     state.current = None;
                 }
                 if toggle.is_some() {
-                    self.fail(format!("Could not read the current input of {name}: {error}"), &error);
+                    self.fail(self.lang.read_failed(&name, &error), &error);
                     self.flush_capabilities();
                 } else if matches!(error, Error::DisplayNotFound(_)) {
                     self.last_refresh = None;

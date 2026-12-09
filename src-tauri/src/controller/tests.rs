@@ -7,6 +7,7 @@ use ddc_core::{DisplayId, Error, Manager, Request, WorkerConfig};
 
 use super::*;
 use crate::config::{Action, Config, Hotkey};
+use crate::i18n::Lang;
 
 const CAPS: &str = "(prot(monitor)vcp(10 60(1B 0F 11 ) D6(01 04))mccs_ver(2.1))";
 
@@ -40,7 +41,7 @@ impl Rig {
         let (tx, rx) = mpsc::channel();
         let renders = Arc::new(Mutex::new(Vec::new()));
         let ui = Box::new(Recorder(renders.clone()));
-        let controller = Controller::new(Ok(manager), config, None, cache_path, tx, ui);
+        let controller = Controller::new(Ok(manager), config, Lang::En, None, cache_path, tx, ui);
         Rig {
             controller,
             rx,
@@ -304,7 +305,15 @@ fn missing_backend_is_reported_in_the_menu() {
     let (tx, _rx) = mpsc::channel();
     let renders = Arc::new(Mutex::new(Vec::new()));
     let ui = Box::new(Recorder(renders.clone()));
-    let mut controller = Controller::new(Err(Error::UnsupportedPlatform), Config::default(), None, None, tx, ui);
+    let mut controller = Controller::new(
+        Err(Error::UnsupportedPlatform),
+        Config::default(),
+        Lang::En,
+        None,
+        None,
+        tx,
+        ui,
+    );
     controller.handle(Event::Refresh);
     controller.handle(hotkey());
     let error = controller.model().error.unwrap();
@@ -319,6 +328,7 @@ fn startup_problems_are_shown() {
     let controller = Controller::new(
         Err(Error::UnsupportedPlatform),
         Config::default(),
+        Lang::En,
         Some("config.json is not valid".into()),
         None,
         tx,
@@ -366,4 +376,22 @@ fn slow_capabilities_read_does_not_starve_the_first_refresh_or_hotkey() {
         [Request::GetVcp(0x60), set, Request::Capabilities]
     );
     assert!(!cold.controller.model().displays[0].loading);
+}
+
+#[test]
+fn errors_follow_the_chosen_language() {
+    let (tx, _rx) = mpsc::channel();
+    let ui = Box::new(Recorder(Arc::default()));
+    let mut controller = Controller::new(
+        Err(Error::UnsupportedPlatform),
+        Config::default(),
+        Lang::Zh,
+        None,
+        None,
+        tx,
+        ui,
+    );
+    controller.handle(Event::Refresh);
+    let error = controller.model().error.unwrap();
+    assert!(error.starts_with("DDC/CI 不可用："), "{error}");
 }

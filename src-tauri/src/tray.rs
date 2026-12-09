@@ -11,14 +11,15 @@ use tauri::{AppHandle, Manager, Wry};
 
 use crate::controller::{Event, MenuModel, Ui};
 use crate::debug;
+use crate::i18n::Lang;
 
 const TRAY_ID: &str = "main";
 const QUIT_ID: &str = "quit";
 const CONFIG_ID: &str = "config";
 const INPUT_PREFIX: &str = "input|";
 
-pub fn create(app: &AppHandle, tx: Sender<Event>, config_path: PathBuf) -> tauri::Result<()> {
-    let menu = build_menu(app, None)?;
+pub fn create(app: &AppHandle, lang: Lang, tx: Sender<Event>, config_path: PathBuf) -> tauri::Result<()> {
+    let menu = build_menu(app, lang, None)?;
     let icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
     let (menu_tx, tray_tx) = (tx.clone(), tx);
     TrayIconBuilder::with_id(TRAY_ID)
@@ -49,31 +50,31 @@ pub fn create(app: &AppHandle, tx: Sender<Event>, config_path: PathBuf) -> tauri
 }
 
 /// Shows the controller's model in the tray. Rendering hops to the main thread.
-pub struct TrayUi(pub AppHandle);
+pub struct TrayUi(pub AppHandle, pub Lang);
 
 impl Ui for TrayUi {
     fn render(&self, model: &MenuModel) {
-        let (app, model) = (self.0.clone(), model.clone());
+        let (app, lang, model) = (self.0.clone(), self.1, model.clone());
         let _ = self.0.run_on_main_thread(move || {
-            if let Err(e) = apply(&app, &model) {
+            if let Err(e) = apply(&app, lang, &model) {
                 debug!("cannot update tray: {e}");
             }
         });
     }
 }
 
-fn apply(app: &AppHandle, model: &MenuModel) -> tauri::Result<()> {
+fn apply(app: &AppHandle, lang: Lang, model: &MenuModel) -> tauri::Result<()> {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return Ok(());
     };
-    tray.set_menu(Some(build_menu(app, Some(model))?))?;
+    tray.set_menu(Some(build_menu(app, lang, Some(model))?))?;
     // A failure must be visible without opening the menu.
     tray.set_title(model.error.as_ref().map(|_| "⚠"))?;
     tray.set_tooltip(Some(model.error.as_deref().unwrap_or("DisplaySwitch")))
 }
 
 /// `None` is the menu shown before the first model arrives.
-fn build_menu(app: &AppHandle, model: Option<&MenuModel>) -> tauri::Result<Menu<Wry>> {
+fn build_menu(app: &AppHandle, lang: Lang, model: Option<&MenuModel>) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::new(app)?;
     let label = |text: &str| MenuItem::new(app, text, false, None::<&str>);
     let separator = || PredefinedMenuItem::separator(app);
@@ -82,7 +83,7 @@ fn build_menu(app: &AppHandle, model: Option<&MenuModel>) -> tauri::Result<Menu<
         for display in &model.displays {
             menu.append(&label(&display.name)?)?;
             if display.loading {
-                menu.append(&label("Reading inputs…")?)?;
+                menu.append(&label(lang.reading_inputs())?)?;
             }
             for input in &display.inputs {
                 let id = input_id(&display.id, input.value);
@@ -98,7 +99,7 @@ fn build_menu(app: &AppHandle, model: Option<&MenuModel>) -> tauri::Result<Menu<
             menu.append(&separator()?)?;
         }
         if model.displays.is_empty() && model.error.is_none() {
-            menu.append(&label("No DDC/CI display found")?)?;
+            menu.append(&label(lang.no_display_found())?)?;
             menu.append(&separator()?)?;
         }
         if let Some(error) = &model.error {
@@ -109,17 +110,11 @@ fn build_menu(app: &AppHandle, model: Option<&MenuModel>) -> tauri::Result<Menu<
     menu.append(&MenuItem::with_id(
         app,
         CONFIG_ID,
-        "Open Config File",
+        lang.open_config(),
         true,
         None::<&str>,
     )?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        QUIT_ID,
-        "Quit DisplaySwitch",
-        true,
-        None::<&str>,
-    )?)?;
+    menu.append(&MenuItem::with_id(app, QUIT_ID, lang.quit(), true, None::<&str>)?)?;
     Ok(menu)
 }
 

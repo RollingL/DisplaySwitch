@@ -7,6 +7,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Lang;
+
 /// Control+Option+Command+I on macOS, Ctrl+Alt+Shift+I elsewhere.
 #[cfg(target_os = "macos")]
 pub const DEFAULT_SHORTCUT: &str = "Control+Alt+Super+I";
@@ -73,20 +75,20 @@ impl Config {
     /// Reads the config, writing the defaults first if there is no file yet.
     /// A file that cannot be used is left alone: the defaults apply and the
     /// problem is returned for display.
-    pub fn load_or_create(path: &Path) -> (Config, Option<String>) {
+    pub fn load_or_create(path: &Path, lang: Lang) -> (Config, Option<String>) {
         match fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(config) => (config, None),
-                Err(e) => (Config::default(), Some(format!("config.json is not valid: {e}"))),
+                Err(e) => (Config::default(), Some(lang.config_invalid(e))),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let config = Config::default();
                 let written = serde_json::to_string_pretty(&config)
                     .map_err(|e| e.to_string())
                     .and_then(|text| write_file(path, &text));
-                (config, written.err().map(|e| format!("Cannot write config.json: {e}")))
+                (config, written.err().map(|e| lang.config_unwritable(e)))
             }
-            Err(e) => (Config::default(), Some(format!("Cannot read config.json: {e}"))),
+            Err(e) => (Config::default(), Some(lang.config_unreadable(e))),
         }
     }
 }
@@ -125,13 +127,13 @@ mod tests {
     #[test]
     fn first_run_writes_the_defaults() {
         let path = temp_dir("first-run").join("nested").join("config.json");
-        let (config, error) = Config::load_or_create(&path);
+        let (config, error) = Config::load_or_create(&path, Lang::En);
         assert_eq!(error, None);
         assert_eq!(config, Config::default());
         let on_disk: Config = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(on_disk, config);
         // And reading it back gives the same thing.
-        assert_eq!(Config::load_or_create(&path), (config, None));
+        assert_eq!(Config::load_or_create(&path, Lang::En), (config, None));
     }
 
     #[test]
@@ -157,7 +159,7 @@ mod tests {
     fn broken_file_is_reported_and_left_untouched() {
         let path = temp_dir("broken").join("config.json");
         write_file(&path, "{ not json").unwrap();
-        let (config, error) = Config::load_or_create(&path);
+        let (config, error) = Config::load_or_create(&path, Lang::En);
         assert_eq!(config, Config::default());
         assert!(error.unwrap().contains("not valid"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
