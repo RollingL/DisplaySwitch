@@ -302,3 +302,23 @@ fn displays_have_independent_workers() {
     assert!(Arc::ptr_eq(&worker_a, &manager.worker(&a).unwrap()));
     assert!(!Arc::ptr_eq(&worker_b, &manager.worker(&b).unwrap()));
 }
+
+#[test]
+fn start_hook_fires_when_the_request_leaves_the_queue() {
+    let mock = Mock::with_display("A");
+    let worker = worker(&mock, config());
+    let _busy = occupy(&mock, &worker);
+    let (tx, rx) = mpsc::channel();
+    let (started, done) = (tx.clone(), tx.clone());
+    worker.submit_observed(
+        set(0x60, 15),
+        move || started.send("start").unwrap(),
+        move |_| done.send("done").unwrap(),
+    );
+    // A superseded request never starts.
+    let (superseding, replaced) = (tx.clone(), tx);
+    worker.submit_observed(set(0x62, 1), move || replaced.send("never").unwrap(), |_| {});
+    worker.submit_observed(set(0x62, 2), move || superseding.send("start").unwrap(), |_| {});
+    assert!(worker.submit(Request::GetVcp(0x11)).wait().is_ok());
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["start", "done", "start"]);
+}

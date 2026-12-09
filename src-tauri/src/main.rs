@@ -1,27 +1,120 @@
 // No console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use ddc_core::{Manager, WorkerConfig};
+mod config;
+mod controller;
+mod dry_run;
+mod tray;
 
-/// Shared with commands, the tray and hotkeys once those exist. `ddc` is the
-/// reason DDC is unavailable when the platform has no backend.
-#[allow(dead_code)]
-struct AppState {
-    ddc: Result<Manager, ddc_core::Error>,
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ddc_core::{Manager, WorkerConfig};
+use tauri::Manager as _;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+use config::Config;
+use controller::{Controller, Debouncer, Event};
+
+/// Diagnostics on stderr: always in debug builds, and in release builds when
+/// `DISPLAYSWITCH_DEBUG` is set.
+pub fn debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(debug_assertions) || std::env::var_os("DISPLAYSWITCH_DEBUG").is_some())
+}
+
+#[macro_export]
+macro_rules! debug {
+    ($($arg:tt)*) => {
+        if $crate::debug_enabled() {
+            eprintln!("[displayswitch] {}", format_args!($($arg)*));
+        }
+    };
+}
+
+fn ddc_manager() -> Result<Manager, ddc_core::Error> {
+    let backend = ddc_core::default_backend()?;
+    let backend = if std::env::var_os("DISPLAYSWITCH_DRY_RUN").is_some() {
+        debug!("dry run: input switches are logged, not sent");
+        Arc::new(dry_run::DryRun(backend))
+    } else {
+        backend
+    };
+    Ok(Manager::new(backend, WorkerConfig::default()))
+}
+
+/// Registers the configured hotkeys. Pressing one only timestamps the press
+/// and passes it to the controller thread; no DDC happens on this thread.
+fn register_hotkeys(app: &tauri::AppHandle, config: &Config, tx: &Sender<Event>) -> Vec<String> {
+    let debouncer = Arc::new(Mutex::new(Debouncer::new(
+        Duration::from_millis(config.debounce_ms),
+        config.hotkeys.len(),
+    )));
+    let mut problems = Vec::new();
+    for (binding, hotkey) in config.hotkeys.iter().enumerate() {
+        let shortcut: Shortcut = match hotkey.shortcut.parse() {
+            Ok(shortcut) => shortcut,
+            Err(e) => {
+                problems.push(format!("Hotkey \"{}\" is not valid: {e}", hotkey.shortcut));
+                continue;
+            }
+        };
+        let (tx, debouncer) = (tx.clone(), debouncer.clone());
+        let registered = app
+            .global_shortcut()
+            .on_shortcut(shortcut, move |_app, _shortcut, event| {
+                let at = Instant::now();
+                if event.state != ShortcutState::Pressed {
+                    return;
+                }
+                let accepted = debouncer.lock().unwrap_or_else(|p| p.into_inner()).accept(binding, at);
+                if accepted {
+                    let _ = tx.send(Event::Hotkey { binding, at });
+                }
+            });
+        if let Err(e) = registered {
+            problems.push(format!("Hotkey \"{}\" could not be registered: {e}", hotkey.shortcut));
+        }
+    }
+    problems
 }
 
 fn main() {
-    // Creating the manager does not touch the DDC bus or start any thread.
-    let state = AppState {
-        ddc: Manager::with_default_backend(WorkerConfig::default()),
-    };
-
     let app = tauri::Builder::default()
-        .manage(state)
-        .setup(|_app| {
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(|app| {
             // A background utility: no Dock icon, no window at launch.
             #[cfg(target_os = "macos")]
-            _app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let handle = app.handle().clone();
+            let config_path = app.path().app_config_dir()?.join("config.json");
+            let cache_path = app.path().app_cache_dir()?.join("capabilities.json");
+            let (config, config_problem) = Config::load_or_create(&config_path);
+            debug!("config: {}", config_path.display());
+
+            let (tx, rx) = mpsc::channel();
+            let mut problems: Vec<String> = config_problem.into_iter().collect();
+            problems.extend(register_hotkeys(&handle, &config, &tx));
+            let startup_error = (!problems.is_empty()).then(|| problems.join("; "));
+
+            tray::create(&handle, tx.clone(), config_path)?;
+
+            // Creating the manager does not touch the DDC bus. Everything that
+            // does runs on the controller thread and the per-display workers.
+            let controller = Controller::new(
+                ddc_manager(),
+                config,
+                startup_error,
+                Some(cache_path),
+                tx.clone(),
+                Box::new(tray::TrayUi(handle)),
+            );
+            std::thread::Builder::new()
+                .name("controller".into())
+                .spawn(move || controller.run(rx))?;
+            let _ = tx.send(Event::Refresh);
             Ok(())
         })
         .build(tauri::generate_context!())

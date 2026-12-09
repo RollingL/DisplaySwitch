@@ -7,3 +7,7 @@ publish.workspace = true
 
 # No dependencies: the macOS backend talks to IOKit through hand-written FFI.
 [dependencies]
+
+[features]
+# Exposes `ddc_core::mock`, an in-memory backend, to other crates' tests.
+mock = []

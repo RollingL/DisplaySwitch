@@ -15,8 +15,8 @@ mod worker;
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(test)]
-pub(crate) mod mock;
+#[cfg(any(test, feature = "mock"))]
+pub mod mock;
 #[cfg(windows)]
 mod windows;
 

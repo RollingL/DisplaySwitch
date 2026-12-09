@@ -65,10 +65,12 @@ impl Default for WorkerConfig {
 }
 
 type Callback = Box<dyn FnOnce(Outcome) + Send>;
+type StartHook = Box<dyn FnOnce() + Send>;
 
 struct Job {
     request: Request,
     deadline: Instant,
+    on_start: Vec<StartHook>,
     waiters: Vec<Callback>,
 }
 
@@ -120,10 +122,27 @@ impl Worker {
     /// Queues a request and returns immediately. `on_done` runs on the worker
     /// thread, exactly once; it must be quick and must not block.
     pub fn submit_with(&self, request: Request, on_done: impl FnOnce(Outcome) + Send + 'static) {
+        self.send(request, Vec::new(), Box::new(on_done));
+    }
+
+    /// Like [`Worker::submit_with`], and also calls `on_start` on the worker
+    /// thread at the moment the request leaves the queue to be executed. It
+    /// is not called for a request that never runs (superseded or cancelled).
+    pub fn submit_observed(
+        &self,
+        request: Request,
+        on_start: impl FnOnce() + Send + 'static,
+        on_done: impl FnOnce(Outcome) + Send + 'static,
+    ) {
+        self.send(request, vec![Box::new(on_start)], Box::new(on_done));
+    }
+
+    fn send(&self, request: Request, on_start: Vec<StartHook>, on_done: Callback) {
         let job = Job {
             request,
             deadline: self.deadline_for(request),
-            waiters: vec![Box::new(on_done)],
+            on_start,
+            waiters: vec![on_done],
         };
         let sent = match &self.tx {
             Some(tx) => tx.send(job).map_err(|e| e.0),
@@ -234,7 +253,8 @@ impl State {
             if self.stop.load(Ordering::Acquire) {
                 break;
             }
-            if let Some(job) = queue.pop_front() {
+            if let Some(mut job) = queue.pop_front() {
+                job.on_start.drain(..).for_each(|hook| hook());
                 let outcome = self.execute(job.request, job.deadline);
                 job.finish(outcome);
             }
@@ -327,6 +347,7 @@ fn enqueue(queue: &mut VecDeque<Job>, job: Job) {
 
 fn merge(existing: &mut Job, job: Job) {
     existing.deadline = existing.deadline.max(job.deadline);
+    existing.on_start.extend(job.on_start);
     existing.waiters.extend(job.waiters);
 }
 

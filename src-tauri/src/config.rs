@@ -1,0 +1,174 @@
+//! User configuration (`config.json` in the app config directory) and the
+//! on-disk cache of capabilities strings.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// Control+Option+Command+I on macOS, Ctrl+Alt+Shift+I elsewhere.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_SHORTCUT: &str = "Control+Alt+Super+I";
+#[cfg(not(target_os = "macos"))]
+pub const DEFAULT_SHORTCUT: &str = "Control+Alt+Shift+I";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// A hotkey pressed again within this many milliseconds is ignored.
+    pub debounce_ms: u64,
+    pub hotkeys: Vec<Hotkey>,
+    /// Inputs offered for a display whose own list cannot be read.
+    /// Omit to use the built-in list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_inputs: Option<Vec<InputEntry>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hotkey {
+    pub shortcut: String,
+    /// Display id this hotkey controls. Omit to control every display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    #[serde(flatten)]
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    /// Switch to the input after the current one in `inputs`, wrapping
+    /// around. An empty list cycles through everything the display offers.
+    Toggle {
+        #[serde(default)]
+        inputs: Vec<u8>,
+    },
+    /// Switch to one fixed input.
+    Switch { input: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputEntry {
+    pub value: u8,
+    pub name: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            debounce_ms: 300,
+            // DisplayPort 1 <-> HDMI 1, the usual two-computer setup.
+            hotkeys: vec![Hotkey {
+                shortcut: DEFAULT_SHORTCUT.into(),
+                display: None,
+                action: Action::Toggle { inputs: vec![15, 17] },
+            }],
+            fallback_inputs: None,
+        }
+    }
+}
+
+impl Config {
+    /// Reads the config, writing the defaults first if there is no file yet.
+    /// A file that cannot be used is left alone: the defaults apply and the
+    /// problem is returned for display.
+    pub fn load_or_create(path: &Path) -> (Config, Option<String>) {
+        match fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(config) => (config, None),
+                Err(e) => (Config::default(), Some(format!("config.json is not valid: {e}"))),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let config = Config::default();
+                let written = serde_json::to_string_pretty(&config)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| write_file(path, &text));
+                (config, written.err().map(|e| format!("Cannot write config.json: {e}")))
+            }
+            Err(e) => (Config::default(), Some(format!("Cannot read config.json: {e}"))),
+        }
+    }
+}
+
+fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::write(path, text).map_err(|e| e.to_string())
+}
+
+/// Capabilities strings by display id. Reading one from a display takes
+/// about two seconds, so they are kept across launches.
+pub fn load_cache(path: &Path) -> HashMap<String, String> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_cache(path: &Path, cache: &HashMap<String, String>) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(cache).map_err(|e| e.to_string())?;
+    write_file(path, &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("displayswitch-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn first_run_writes_the_defaults() {
+        let path = temp_dir("first-run").join("nested").join("config.json");
+        let (config, error) = Config::load_or_create(&path);
+        assert_eq!(error, None);
+        assert_eq!(config, Config::default());
+        let on_disk: Config = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk, config);
+        // And reading it back gives the same thing.
+        assert_eq!(Config::load_or_create(&path), (config, None));
+    }
+
+    #[test]
+    fn parses_every_kind_of_binding() {
+        let text = r#"{
+            "hotkeys": [
+                { "shortcut": "Control+Alt+Super+I", "action": "toggle", "inputs": [15, 17] },
+                { "shortcut": "Control+Alt+Super+1", "action": "switch", "input": 27, "display": "DEL-427A-00000001" },
+                { "shortcut": "Control+Alt+Super+N", "action": "toggle" }
+            ],
+            "fallback_inputs": [{ "value": 15, "name": "PC" }]
+        }"#;
+        let config: Config = serde_json::from_str(text).unwrap();
+        assert_eq!(config.debounce_ms, 300);
+        assert_eq!(config.hotkeys[0].action, Action::Toggle { inputs: vec![15, 17] });
+        assert_eq!(config.hotkeys[1].action, Action::Switch { input: 27 });
+        assert_eq!(config.hotkeys[1].display.as_deref(), Some("DEL-427A-00000001"));
+        assert_eq!(config.hotkeys[2].action, Action::Toggle { inputs: vec![] });
+        assert_eq!(config.fallback_inputs.unwrap()[0].name, "PC");
+    }
+
+    #[test]
+    fn broken_file_is_reported_and_left_untouched() {
+        let path = temp_dir("broken").join("config.json");
+        write_file(&path, "{ not json").unwrap();
+        let (config, error) = Config::load_or_create(&path);
+        assert_eq!(config, Config::default());
+        assert!(error.unwrap().contains("not valid"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn cache_round_trips_and_tolerates_a_missing_file() {
+        let path = temp_dir("cache").join("capabilities.json");
+        assert!(load_cache(&path).is_empty());
+        let cache = HashMap::from([("A".to_string(), "(vcp(60(0F 11)))".to_string())]);
+        save_cache(&path, &cache).unwrap();
+        assert_eq!(load_cache(&path), cache);
+    }
+}
