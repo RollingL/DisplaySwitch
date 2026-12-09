@@ -123,9 +123,9 @@ fn main() {
                 let seconds = value.to_str().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
                 std::thread::spawn(move || {
                     settings::open(&handle);
-                    if std::env::var_os("DISPLAYSWITCH_SELF_TEST").is_some() {
+                    if let Some(mode) = std::env::var_os("DISPLAYSWITCH_SELF_TEST") {
                         std::thread::sleep(std::time::Duration::from_secs(3));
-                        settings::self_test(&handle);
+                        settings::self_test(&handle, mode == "autostart");
                     }
                     if seconds > 0 {
                         std::thread::sleep(std::time::Duration::from_secs(seconds));

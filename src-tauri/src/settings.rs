@@ -448,17 +448,28 @@ pub fn open_later(app: &AppHandle) {
 }
 
 /// For automated checks: drives the open page through the calls a user
-/// would cause. It pauses and resumes the hotkeys, then saves the bindings
-/// unchanged. The results show up in the diagnostic log.
-pub fn self_test(app: &AppHandle) {
-    const SCRIPT: &str = "(async () => { \
+/// would cause. The results show up in the diagnostic log.
+///
+/// Normally it pauses and resumes the hotkeys, then saves the settings
+/// unchanged. With `autostart` it instead ticks "start at login", waits four
+/// seconds, and unticks it again, touching nothing else.
+pub fn self_test(app: &AppHandle, autostart: bool) {
+    const SAVE: &str = "(async () => { \
         const invoke = window.__TAURI__.core.invoke; \
         await invoke('set_recording', { recording: true }); \
         await invoke('set_recording', { recording: false }); \
         document.getElementById('save').click(); \
     })()";
+    const AUTOSTART: &str = "(async () => { \
+        const box = document.getElementById('autostart'); \
+        if (box.checked) return; \
+        box.click(); \
+        await new Promise((done) => setTimeout(done, 4000)); \
+        if (box.checked) box.click(); \
+    })()";
     if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-        debug!("settings: self test: {:?}", window.eval(SCRIPT));
+        let script = if autostart { AUTOSTART } else { SAVE };
+        debug!("settings: self test: {:?}", window.eval(script));
     }
 }
 

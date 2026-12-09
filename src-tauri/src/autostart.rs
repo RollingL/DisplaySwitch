@@ -330,6 +330,32 @@ mod tests {
         platform::unregister_at(&path).unwrap();
     }
 
+    /// The user's real LaunchAgents folder: turn start at login on, look, and
+    /// turn it off again. Changes the system, so it only runs when asked for:
+    /// `cargo test -p displayswitch -- --ignored real_login_item`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes to the user's LaunchAgents folder"]
+    fn real_login_item_round_trip() {
+        assert!(!is_enabled(), "start at login is already on; not touching it");
+        let home = std::env::var_os("HOME").unwrap();
+        let path = agent_path(Path::new(&home), NAME);
+
+        set_enabled(true).unwrap();
+        println!(
+            "registered: {}\n{}",
+            path.display(),
+            std::fs::read_to_string(&path).unwrap()
+        );
+        assert!(path.exists());
+        assert_eq!(registered(), std::env::current_exe().ok());
+        assert_eq!(repair(), Ok(false));
+
+        set_enabled(false).unwrap();
+        assert!(!path.exists());
+        assert!(!is_enabled());
+    }
+
     /// The real registry, under a value name of its own that is removed again.
     #[cfg(windows)]
     #[test]
