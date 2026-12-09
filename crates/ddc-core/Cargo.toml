@@ -1,0 +1,9 @@
+[package]
+name = "ddc-core"
+description = "DDC/CI monitor control core: platform backends and a serialized per-display worker"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No dependencies: the macOS backend talks to IOKit through hand-written FFI.
+[dependencies]

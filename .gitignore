@@ -1,0 +1,8 @@
+/target/
+/src-tauri/gen/
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+.idea/
+.vscode/
