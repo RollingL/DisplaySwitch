@@ -2,7 +2,7 @@
 
 // The parts of the settings page that decide what gets saved and what a
 // fresh look at the displays may overwrite. No DOM here, so that Node can
-// test it: `node --test ui/tests`.
+// test it: `node --test ui/tests/settings-logic.test.js`.
 
 (function (root) {
   /** An input list the app will accept: non-empty, named, numbers 0-255 and unique. */

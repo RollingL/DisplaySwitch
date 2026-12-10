@@ -39,7 +39,7 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Test the settings page logic
-        run: node --test ui/tests
+        run: node --test ui/tests/settings-logic.test.js
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
