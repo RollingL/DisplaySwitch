@@ -33,6 +33,8 @@ pub struct MockState {
     pub displays: Mutex<Vec<DisplayInfo>>,
     /// How long every command takes.
     pub delay: Mutex<Duration>,
+    /// How long opening a channel takes.
+    pub open_delay: Mutex<Duration>,
     /// Errors handed out to the next commands, one each, before they succeed again.
     pub failures: Mutex<VecDeque<Error>>,
     /// What every display reads for a VCP code, unless it has its own value.
@@ -95,6 +97,8 @@ impl DdcBackend for Mock {
             return Err(Error::DisplayNotFound(id.clone()));
         }
         self.opens.fetch_add(1, Ordering::SeqCst);
+        let open_delay = *self.open_delay.lock().unwrap();
+        sleep(open_delay);
         Ok(Box::new(MockChannel {
             mock: self.state.clone(),
             id: id.clone(),

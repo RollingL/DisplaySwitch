@@ -347,3 +347,41 @@ fn waits_for_the_display_to_settle_after_a_write() {
     assert!(calls[2].start - calls[1].end >= 80 * MS);
     assert!(calls[3].start - calls[2].end < 40 * MS);
 }
+
+#[test]
+fn nothing_is_sent_once_the_deadline_has_passed_while_waiting() {
+    // The wait for the display to settle outlasts the second request's deadline.
+    let mock = Mock::with_display("A");
+    let worker = worker(
+        &mock,
+        WorkerConfig {
+            timeout: 80 * MS,
+            settle_after_write: 250 * MS,
+            ..config()
+        },
+    );
+    assert_eq!(worker.set_vcp(0x60, 15), Ok(()));
+    assert_eq!(worker.set_vcp(0x62, 1), Err(Error::Timeout));
+    thread::sleep(400 * MS);
+    assert_eq!(mock.requests(), [set(0x60, 15)]);
+}
+
+#[test]
+fn nothing_is_sent_once_the_deadline_has_passed_while_opening() {
+    let mock = Mock::with_display("A");
+    *mock.open_delay.lock().unwrap() = 200 * MS;
+    let worker = worker(
+        &mock,
+        WorkerConfig {
+            timeout: 80 * MS,
+            ..config()
+        },
+    );
+    assert_eq!(worker.set_vcp(0x60, 15), Err(Error::Timeout));
+    thread::sleep(350 * MS);
+    assert!(mock.requests().is_empty());
+    // The channel that was opened is kept: the next request does not pay again.
+    *mock.open_delay.lock().unwrap() = Duration::ZERO;
+    assert_eq!(worker.set_vcp(0x60, 15), Ok(()));
+    assert_eq!(mock.opens.load(Ordering::SeqCst), 1);
+}

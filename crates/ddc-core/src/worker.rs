@@ -285,7 +285,7 @@ impl State {
             if Instant::now() >= deadline {
                 return Err(Error::Timeout);
             }
-            let error = match self.attempt(request) {
+            let error = match self.attempt(request, deadline) {
                 Ok(reply) => return Ok(reply),
                 Err(error) => error,
             };
@@ -301,17 +301,29 @@ impl State {
         }
     }
 
-    fn attempt(&mut self, request: Request) -> Outcome {
+    /// One try at a request. Nothing is sent to the display after `deadline`:
+    /// the caller has been told the request timed out by then, and a display
+    /// that switches input afterwards would contradict that.
+    fn attempt(&mut self, request: Request, deadline: Instant) -> Outcome {
         let wait =
             |since: Option<Instant>, gap: Duration| since.map_or(Duration::ZERO, |t| gap.saturating_sub(t.elapsed()));
         let pause = wait(self.last_command, self.config.min_interval)
             .max(wait(self.last_write, self.config.settle_after_write));
+        if Instant::now() + pause >= deadline {
+            return Err(Error::Timeout);
+        }
         if !pause.is_zero() {
             thread::sleep(pause);
         }
-        let channel = match &mut self.channel {
-            Some(channel) => channel,
-            None => self.channel.insert(self.backend.open(&self.id)?),
+        if self.channel.is_none() {
+            self.channel = Some(self.backend.open(&self.id)?);
+            // Opening can be slow; the channel is kept either way.
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+        }
+        let Some(channel) = &mut self.channel else {
+            return Err(Error::WorkerStopped);
         };
         let result = match request {
             Request::GetVcp(code) => channel.get_vcp(code).map(Reply::Vcp),
