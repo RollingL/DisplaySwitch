@@ -91,6 +91,28 @@ jobs:
           if (-not $secondExited) { Write-Error "a second instance kept running"; exit 1 }
           if (-not (Select-String -Path app-ci-log.txt -Pattern 'menu:' -Quiet)) { Write-Error "the menu was never built"; exit 1 }
 
+      # Chooses an input as a click in the menu would, in dry-run mode. The
+      # menu must be ticked in place: replacing it would close it if it were
+      # open, which users saw as the menu flashing and vanishing.
+      - name: Smoke test the tray menu update
+        shell: pwsh
+        run: |
+          $env:DISPLAYSWITCH_LOG = "$PWD\menu-ci-log.txt"
+          $env:DISPLAYSWITCH_DRY_RUN = '1'
+          $env:DISPLAYSWITCH_SELF_TEST = 'menu'
+          $app = Start-Process target\release\displayswitch.exe -PassThru
+          Start-Sleep -Seconds 9
+          $alive = -not $app.HasExited
+          Get-Process displayswitch -ErrorAction SilentlyContinue | Stop-Process -Force
+          $log = Get-Content menu-ci-log.txt -Encoding utf8
+          $log | Select-String -Pattern 'tray:|self test|switched'
+          if (-not $alive) { Write-Error "the app exited on its own"; exit 1 }
+          $chosen = ($log | Select-String -SimpleMatch 'self test: choosing Some' | Select-Object -First 1).LineNumber
+          if (-not $chosen) { Write-Error "nothing to choose from the menu"; exit 1 }
+          $after = $log | Select-Object -Skip $chosen
+          if ($after | Select-String -SimpleMatch 'tray: menu rebuilt') { Write-Error "the menu was rebuilt for a change of tick"; exit 1 }
+          if (-not ($after | Select-String -SimpleMatch 'tray: ticks updated in place')) { Write-Error "the tick was not updated"; exit 1 }
+
       # Opens the settings window, lets its page load, and closes it again.
       - name: Smoke test the settings window
         shell: pwsh

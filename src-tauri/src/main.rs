@@ -94,6 +94,7 @@ fn main() {
                 settings::Settings::start(&handle, config.clone(), config_path.clone(), lang, tx.clone());
             problems.extend(hotkey_problems);
             let shared_model = settings.model.clone();
+            let menu_model = shared_model.clone();
             app.manage(settings);
             let startup_error = (!problems.is_empty()).then(|| problems.join("; "));
 
@@ -108,12 +109,33 @@ fn main() {
                 startup_error,
                 Some(cache_path),
                 tx.clone(),
-                Box::new(tray::TrayUi(handle.clone(), lang, shared_model)),
+                Box::new(tray::TrayUi::new(handle.clone(), lang, shared_model)),
             );
             std::thread::Builder::new()
                 .name("controller".into())
                 .spawn(move || controller.run(rx))?;
             let _ = tx.send(Event::Refresh);
+
+            // For automated checks, and only in dry-run mode where nothing is
+            // sent to a display: choose an input that is not the current one,
+            // as a click in the menu would. The menu must then be ticked in
+            // place, not rebuilt.
+            let dry_run = std::env::var_os("DISPLAYSWITCH_DRY_RUN").is_some();
+            if dry_run && std::env::var_os("DISPLAYSWITCH_SELF_TEST").is_some_and(|mode| mode == "menu") {
+                let (tx, model) = (tx.clone(), menu_model.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                    let model = model.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    let choice = model.displays.first().and_then(|display| {
+                        let input = display.inputs.iter().find(|input| !input.current)?;
+                        Some((display.id.clone(), input.value))
+                    });
+                    debug!("self test: choosing {choice:?} from the menu");
+                    if let Some((display, input)) = choice {
+                        let _ = tx.send(Event::Select { display, input });
+                    }
+                });
+            }
 
             // For automated checks: `DISPLAYSWITCH_OPEN_SETTINGS=<seconds>` opens
             // the settings window at launch and closes it after that long
