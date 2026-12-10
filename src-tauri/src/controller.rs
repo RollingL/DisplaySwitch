@@ -596,9 +596,17 @@ impl Controller {
         // toggle goes by it.
         let current = match self.state_mut(&display) {
             Some(state) => {
-                if let (Ok(value), None) = (&result, state.trusted_write()) {
-                    state.current = Some(input_value(*value));
-                    state.current_at = Some(Instant::now());
+                match (&result, state.trusted_write()) {
+                    (Ok(value), None) => {
+                        state.current = Some(input_value(*value));
+                        state.current_at = Some(Instant::now());
+                    }
+                    // No answer, and not because of a switch made here: most
+                    // likely the other computer is switching the display.
+                    // The last known input stays on show, but is no longer
+                    // fresh enough to call a switch to it redundant.
+                    (Err(_), None) => state.current_at = None,
+                    _ => {}
                 }
                 // A switch requested while this read was out decides where
                 // a toggle starts from.

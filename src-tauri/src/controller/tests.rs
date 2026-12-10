@@ -789,3 +789,25 @@ fn twins_that_cannot_be_told_apart_are_never_controlled() {
     assert!(rig.controller.model().displays.is_empty());
     assert!(rig.touched().is_empty());
 }
+
+#[test]
+fn a_display_that_stops_answering_is_not_assumed_to_be_where_it_was() {
+    // Seen on HDMI 1 a moment ago. Then a read fails: the display is busy
+    // changing input, because the other computer switched it. Choosing
+    // HDMI 1 now must be sent, not waved away as "already there".
+    let mut rig = Rig::new(Config::default(), None);
+    rig.send(Event::Refresh);
+    assert_eq!(rig.current(), ["HDMI 1"]);
+    let busy = Error::Io {
+        op: "GetVCPFeatureAndVCPFeatureReply",
+        code: 0xC026_2589,
+    };
+    rig.mock.fail_next([busy.clone(), busy.clone(), busy]);
+    rig.controller.last_refresh = None;
+    rig.send(Event::Refresh);
+    // The menu keeps its last known mark rather than going blank...
+    assert_eq!(rig.current(), ["HDMI 1"]);
+    // ...but that mark is no longer taken as fact.
+    rig.send(select("A", 17));
+    assert_eq!(rig.writes(), [(0x60, 17)]);
+}
