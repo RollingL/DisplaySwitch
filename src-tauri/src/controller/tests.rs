@@ -686,3 +686,32 @@ fn debouncer_can_be_resized() {
     debouncer.resize(2);
     assert!(debouncer.accept(1, t0));
 }
+
+#[test]
+fn the_last_of_several_quick_choices_wins() {
+    // On HDMI 1. DisplayPort 1 is chosen, and HDMI 1 again before the first
+    // write has finished. The display must end up on HDMI 1.
+    let mut rig = Rig::new(Config::default(), None);
+    rig.send(Event::Refresh);
+    rig.mock.set_delay(Duration::from_millis(80));
+    rig.controller.handle(select("A", 15));
+    rig.controller.handle(select("A", 17));
+    rig.send(select("A", 17));
+    assert_eq!(rig.writes().last(), Some(&(0x60, 17)));
+    assert_eq!(rig.mock.values.lock().unwrap()[&0x60], 17);
+    assert_eq!(rig.current(), ["HDMI 1"]);
+    // The repeated choice of HDMI 1 was not sent twice.
+    assert!(rig.writes().len() <= 2, "{:?}", rig.writes());
+}
+
+#[test]
+fn a_toggle_pressed_during_a_switch_goes_by_where_the_display_is_headed() {
+    let mut rig = Rig::new(Config::default(), None);
+    rig.send(Event::Refresh);
+    rig.mock.set_delay(Duration::from_millis(80));
+    rig.controller.handle(select("A", 15));
+    rig.send(hotkey());
+    // Headed for DisplayPort 1, so the toggle means HDMI 1.
+    assert_eq!(rig.writes().last(), Some(&(0x60, 17)));
+    assert_eq!(rig.current(), ["HDMI 1"]);
+}

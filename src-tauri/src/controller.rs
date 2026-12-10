@@ -134,6 +134,11 @@ struct DisplayState {
     current_at: Option<Instant>,
     /// When an input was last written successfully.
     written_at: Option<Instant>,
+    /// The input of the newest switch that has been requested and not yet
+    /// reported back: where the display is headed.
+    heading: Option<u8>,
+    /// Switches requested and not yet reported back.
+    switches_in_flight: usize,
 }
 
 impl DisplayState {
@@ -144,6 +149,14 @@ impl DisplayState {
     /// The current input, if the last write is recent enough to trust.
     fn trusted_write(&self) -> Option<u8> {
         self.current.filter(|_| Self::within(self.written_at, TRUST_WRITE))
+    }
+
+    /// The input to reason from when deciding the next switch: where the
+    /// display is headed if a switch is under way, else its current input
+    /// if that was learned within `window`. Going by the current input
+    /// alone would drop the last of several quick choices.
+    fn expected_within(&self, window: Duration) -> Option<u8> {
+        self.heading.or_else(|| self.known_within(window))
     }
 
     /// The current input, if it was learned within `window`.
@@ -273,6 +286,12 @@ impl Controller {
             Event::Capabilities { display, result } => self.on_capabilities(display, result),
             Event::Switched { display, input, result } => {
                 let name = self.display_name(&display);
+                if let Some(state) = self.state_mut(&display) {
+                    state.switches_in_flight = state.switches_in_flight.saturating_sub(1);
+                    if state.switches_in_flight == 0 {
+                        state.heading = None;
+                    }
+                }
                 match result {
                     Ok(()) => {
                         // The write is taken at its word; see the module notes.
@@ -435,6 +454,8 @@ impl Controller {
                         current: None,
                         current_at: None,
                         written_at: None,
+                        heading: None,
+                        switches_in_flight: 0,
                     }
                 }
             };
@@ -483,7 +504,7 @@ impl Controller {
                 Action::Toggle { inputs } => {
                     // Right after a switch the display would not answer a
                     // read anyway; go by what was just written or read.
-                    let recent = self.state_mut(&id).and_then(|state| state.known_within(RECENT_READ));
+                    let recent = self.state_mut(&id).and_then(|state| state.expected_within(RECENT_READ));
                     match recent {
                         Some(current) => self.toggle_from(&id, inputs, current, Some(at)),
                         None => self.read(&id, Some((inputs.clone(), at))),
@@ -511,7 +532,9 @@ impl Controller {
 
     /// Switches a display unless it was seen on that input moments ago.
     fn switch_unless_there(&mut self, display: &DisplayId, input: u8, pressed: Option<Instant>) {
-        let known = self.state_mut(display).and_then(|state| state.known_within(KNOWN_FOR));
+        let known = self
+            .state_mut(display)
+            .and_then(|state| state.expected_within(KNOWN_FOR));
         if known == Some(input) {
             debug!("{} is already on {input}: nothing sent", self.display_name(display));
             self.flush_capabilities();
@@ -542,7 +565,9 @@ impl Controller {
                     state.current = Some(input_value(*value));
                     state.current_at = Some(Instant::now());
                 }
-                state.current
+                // A switch requested while this read was out decides where
+                // a toggle starts from.
+                state.heading.or(state.current)
             }
             None => return,
         };
@@ -636,6 +661,10 @@ impl Controller {
         let Some(worker) = self.worker(display) else {
             return self.render(true);
         };
+        if let Some(state) = self.state_mut(display) {
+            state.heading = Some(input);
+            state.switches_in_flight += 1;
+        }
         let (tx, started, id) = (self.tx.clone(), self.tx.clone(), display.clone());
         worker.submit_observed(
             Request::SetVcp {
