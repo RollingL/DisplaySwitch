@@ -450,7 +450,7 @@ fn several_displays_are_left_alone_until_one_is_chosen() {
     let model = rig.controller.model();
     assert!(model.needs_choice);
     assert!(model.displays.is_empty());
-    let available: Vec<&str> = model.available.iter().map(|(id, _)| id.0.as_str()).collect();
+    let available: Vec<&str> = model.available.iter().map(|d| d.id.0.as_str()).collect();
     assert_eq!(available, ["HP", "BENQ", "DELL"]);
     assert_eq!(model.error.as_deref(), Some("Choose the display to control…"));
     // Not one command reached any of them, the stray menu click included.
@@ -531,7 +531,7 @@ fn a_configured_input_list_replaces_and_renames_the_displays_own() {
     rig.send(Event::SetConfig {
         hotkeys: rig.controller.config.hotkeys.clone(),
         controlled: Some(vec!["HP".into()]),
-        displays: BTreeMap::from([("HP".to_string(), DisplayConfig { inputs })]),
+        displays: BTreeMap::from([("HP".to_string(), DisplayConfig { name: None, inputs })]),
     });
 
     let display = &rig.controller.model().displays[0];
@@ -714,4 +714,78 @@ fn a_toggle_pressed_during_a_switch_goes_by_where_the_display_is_headed() {
     // Headed for DisplayPort 1, so the toggle means HDMI 1.
     assert_eq!(rig.writes().last(), Some(&(0x60, 17)));
     assert_eq!(rig.current(), ["HDMI 1"]);
+}
+
+/// Two displays of one model that report the same identity, on two ports.
+fn twins() -> Rig {
+    let rig = Rig::with_displays(binding(None, Action::Switch { input: 15 }), None, &[]);
+    rig.mock.add_display_at("TWIN", Some("port-a"));
+    rig.mock.add_display_at("TWIN", Some("port-b"));
+    rig
+}
+
+#[test]
+fn unplugging_a_twin_does_not_hand_its_commands_to_the_other() {
+    let mut rig = twins();
+    rig.send(Event::Refresh);
+    let ids: Vec<String> = rig
+        .controller
+        .model()
+        .available
+        .iter()
+        .map(|d| d.id.0.clone())
+        .collect();
+    assert!(
+        ids[0].starts_with("TWIN@") && ids[1].starts_with("TWIN@") && ids[0] != ids[1],
+        "{ids:?}"
+    );
+    let (first, second) = (ids[0].clone(), ids[1].clone());
+
+    rig.control(&[&first]);
+    rig.controller.age_knowledge();
+    rig.send(hotkey());
+    assert_eq!(rig.switches(), [(first.clone(), 15)]);
+
+    // The chosen one is unplugged. The one that is left must not inherit it.
+    rig.mock.displays.lock().unwrap().remove(0);
+    rig.controller.age_knowledge();
+    rig.send(Event::Refresh);
+    rig.send(hotkey());
+    assert!(rig.controller.model().displays.is_empty());
+    assert_eq!(rig.switches(), [(first.clone(), 15)]);
+    assert!(!rig.touched().contains(&second) && !rig.touched().contains(&"TWIN".to_string()));
+}
+
+#[test]
+fn a_chosen_twin_stays_chosen_when_the_other_is_unplugged() {
+    let mut rig = twins();
+    rig.send(Event::Refresh);
+    let first = rig.controller.model().available[0].id.0.clone();
+    rig.control(&[&first]);
+
+    rig.mock.displays.lock().unwrap().remove(1);
+    rig.controller.age_knowledge();
+    rig.send(Event::Refresh);
+    let model = rig.controller.model();
+    assert_eq!(model.displays.len(), 1);
+    assert_eq!(model.displays[0].id.0, first);
+    rig.send(hotkey());
+    assert_eq!(rig.switches(), [(first, 15)]);
+}
+
+#[test]
+fn twins_that_cannot_be_told_apart_are_never_controlled() {
+    let mut rig = Rig::with_displays(binding(None, Action::Switch { input: 15 }), None, &["TWIN", "TWIN"]);
+    rig.send(Event::Refresh);
+    let model = rig.controller.model();
+    assert!(model.available.iter().all(|d| d.ambiguous));
+    let error = model.error.expect("the user is told");
+    assert!(error.starts_with("Two TWIN displays cannot be told apart"), "{error}");
+
+    // Not by choosing them, not by a hotkey, not by a stray menu click.
+    rig.control(&["TWIN#1", "TWIN#2", "TWIN"]);
+    rig.send(hotkey());
+    rig.send(select("TWIN#1", 15));
+    assert!(rig.controller.model().displays.is_empty());
+    assert!(rig.touched().is_empty());
 }

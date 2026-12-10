@@ -57,13 +57,28 @@ impl Mock {
     }
 
     pub fn add_display(&self, id: &str) {
+        self.add_display_at(id, None);
+    }
+
+    /// Adds a display with the EDID identity `identity`, plugged in at
+    /// `location`. Two displays may share an identity.
+    pub fn add_display_at(&self, identity: &str, location: Option<&str>) {
         self.displays.lock().unwrap().push(DisplayInfo {
-            id: DisplayId(id.into()),
-            name: id.into(),
+            id: DisplayId(identity.into()),
+            name: identity.into(),
             manufacturer: "TST".into(),
             product_code: 1,
             serial_number: 1,
+            location: location.map(str::to_string),
+            alias: None,
+            ambiguous: false,
         });
+    }
+
+    fn listed(&self) -> Vec<DisplayInfo> {
+        let mut displays = self.displays.lock().unwrap().clone();
+        crate::edid::finalize(&mut displays);
+        displays
     }
 
     pub fn set_delay(&self, delay: Duration) {
@@ -89,13 +104,12 @@ impl Mock {
 
 impl DdcBackend for Mock {
     fn enumerate(&self) -> Result<Vec<DisplayInfo>, Error> {
-        Ok(self.displays.lock().unwrap().clone())
+        Ok(self.listed())
     }
 
     fn open(&self, id: &DisplayId) -> Result<Box<dyn DdcChannel>, Error> {
-        if !self.displays.lock().unwrap().iter().any(|d| &d.id == id) {
-            return Err(Error::DisplayNotFound(id.clone()));
-        }
+        // Commands are logged under the id the display was opened by.
+        crate::backend::pick(self.listed().into_iter().map(|d| (d, ())).collect(), id)?;
         self.opens.fetch_add(1, Ordering::SeqCst);
         let open_delay = *self.open_delay.lock().unwrap();
         sleep(open_delay);

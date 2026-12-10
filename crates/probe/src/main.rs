@@ -459,6 +459,20 @@ fn run(options: &Options, report: &mut Report) {
             "  - {}  [{}]  厂商 {:?} 型号码 {:#06x} 序列号 {:#010x}",
             display.name, display.id, display.manufacturer, display.product_code, display.serial_number
         ));
+        report.line(format!(
+            "      连接位置: {}  别名: {}",
+            display.location.as_deref().unwrap_or("(未知)"),
+            display
+                .alias
+                .as_ref()
+                .map_or("(无)".to_string(), |alias| alias.to_string())
+        ));
+        if display.ambiguous {
+            report.problem(format!(
+                "{} 与另一台相同的显示器无法区分，程序不会控制它们",
+                display.name
+            ));
+        }
     }
     if displays.is_empty() {
         report.problem("没有找到支持 DDC/CI 的显示器");

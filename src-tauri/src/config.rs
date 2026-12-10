@@ -37,6 +37,10 @@ pub struct Config {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DisplayConfig {
+    /// The display's name when it was last seen, so that it can be shown
+    /// while it is not connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The inputs to offer for this display, replacing the list it reports
     /// about itself. For displays whose own list is wrong or incomplete, and
     /// for giving inputs names such as "Mac mini".
@@ -92,6 +96,13 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Whether anything in the config refers to this display id.
+    pub fn mentions(&self, id: &str) -> bool {
+        self.controlled.as_ref().is_some_and(|ids| ids.iter().any(|c| c == id))
+            || self.hotkeys.iter().any(|hotkey| hotkey.display.as_deref() == Some(id))
+            || self.displays.contains_key(id)
+    }
+
     /// The displays to control out of `available`, and whether the user
     /// still has to choose. Nothing is controlled that the user did not
     /// pick, with one exception: a display that is the only one.

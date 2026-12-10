@@ -38,6 +38,9 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Test the settings page logic
+        run: node --test ui/tests
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -107,6 +110,27 @@ jobs:
           foreach ($line in 'settings: window opened', 'settings: page loaded', 'hotkeys paused for recording', 'hotkeys resumed', 'settings: saved', 'settings: window closed') {
             if (-not (Select-String -Path settings-ci-log.txt -SimpleMatch $line -Quiet)) { Write-Error "missing log line: $line"; exit 1 }
           }
+
+      # Closes the settings window thirty times while the page is changing
+      # the hotkeys. The last log line comes from the main thread, so it is
+      # only there if nothing froze, and it says the hotkeys are back.
+      - name: Stress test closing the settings window
+        shell: pwsh
+        run: |
+          $env:DISPLAYSWITCH_LOG = "$PWD\stress-ci-log.txt"
+          $env:DISPLAYSWITCH_OPEN_SETTINGS = '0'
+          $env:DISPLAYSWITCH_SELF_TEST = 'stress'
+          $app = Start-Process target\release\displayswitch.exe -PassThru
+          $finished = $false
+          foreach ($second in 1..90) {
+            Start-Sleep -Seconds 1
+            if ((Test-Path stress-ci-log.txt) -and (Select-String -Path stress-ci-log.txt -SimpleMatch 'stress test finished' -Quiet)) { $finished = $true; break }
+            if ($app.HasExited) { break }
+          }
+          Get-Process displayswitch -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (Test-Path stress-ci-log.txt) { Get-Content stress-ci-log.txt -Encoding utf8 | Select-Object -Last 12 }
+          if (-not $finished) { Write-Error "the app froze or exited during the stress test"; exit 1 }
+          if (-not (Select-String -Path stress-ci-log.txt -SimpleMatch 'hotkeys registered: 1 of 1' -Quiet)) { Write-Error "the hotkey did not come back"; exit 1 }
 
       - name: Package
         shell: pwsh

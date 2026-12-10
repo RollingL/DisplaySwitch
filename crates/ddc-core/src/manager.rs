@@ -31,7 +31,7 @@ impl Manager {
             let mut workers = self.lock();
             let stale: Vec<DisplayId> = workers
                 .keys()
-                .filter(|id| !displays.iter().any(|d| &d.id == *id))
+                .filter(|id| !displays.iter().any(|d| d.answers_to(id)))
                 .cloned()
                 .collect();
             stale.iter().filter_map(|id| workers.remove(id)).collect()

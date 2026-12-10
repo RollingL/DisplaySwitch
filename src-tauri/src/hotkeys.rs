@@ -1,6 +1,8 @@
 //! Global hotkeys: validating bindings, and swapping the registered set for
 //! a new one without losing the old one if the system refuses.
 
+use std::sync::Mutex;
+
 use tauri_plugin_global_shortcut::Shortcut;
 
 use crate::config::{Action, Hotkey};
@@ -119,6 +121,96 @@ pub fn replace(registrar: &mut dyn Registrar, old: &Active, new: &[Shortcut]) ->
     Err(refused)
 }
 
+/// The registered hotkeys, and whether they are paused while one is recorded.
+///
+/// Registering with the system waits for the main thread. So no lock on this
+/// state is held while the registrar is called, and nothing here may be
+/// called from the main thread: the main thread waiting for a lock whose
+/// holder waits for the main thread would freeze the app. Changes are made
+/// one at a time under `changing`, which the main thread never takes.
+#[derive(Default)]
+pub struct Bindings {
+    changing: Mutex<()>,
+    state: Mutex<BindingState>,
+}
+
+#[derive(Default, Clone)]
+struct BindingState {
+    /// Shortcuts that should be registered with the system.
+    active: Active,
+    /// While a shortcut is being recorded they are all unregistered, so
+    /// that the keys reach the page instead of switching an input.
+    recording: bool,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Bindings {
+    pub fn new(active: Active) -> Self {
+        Bindings {
+            changing: Mutex::new(()),
+            state: Mutex::new(BindingState {
+                active,
+                recording: false,
+            }),
+        }
+    }
+
+    /// Pauses the hotkeys for recording, or resumes them. Returns whether
+    /// anything changed.
+    pub fn set_recording(&self, registrar: &mut dyn Registrar, recording: bool) -> bool {
+        let _changing = locked(&self.changing);
+        let state = locked(&self.state).clone();
+        if state.recording == recording {
+            return false;
+        }
+        for (binding, shortcut) in &state.active {
+            if recording {
+                registrar.unregister(shortcut);
+            } else {
+                let _ = registrar.register(*binding, shortcut);
+            }
+        }
+        locked(&self.state).recording = recording;
+        true
+    }
+
+    /// Replaces the hotkeys with `new`, all or nothing, and ends recording
+    /// either way. If the system refuses any, the old ones are back in
+    /// force and the refusals are returned by binding index.
+    pub fn replace(&self, registrar: &mut dyn Registrar, new: &[Shortcut]) -> Result<(), Vec<(usize, String)>> {
+        let _changing = locked(&self.changing);
+        let state = locked(&self.state).clone();
+        // While recording, the old set is not registered.
+        let registered = if state.recording {
+            Active::new()
+        } else {
+            state.active.clone()
+        };
+        let outcome = replace(registrar, &registered, new);
+        if outcome.is_err() && state.recording {
+            for (binding, shortcut) in &state.active {
+                let _ = registrar.register(*binding, shortcut);
+            }
+        }
+        let mut current = locked(&self.state);
+        current.recording = false;
+        match outcome {
+            Ok(active) => {
+                current.active = active;
+                Ok(())
+            }
+            Err(refused) => Err(refused),
+        }
+    }
+
+    pub fn active(&self) -> Active {
+        locked(&self.state).active.clone()
+    }
+}
+
 /// Registers what can be registered and reports the rest. Used at startup,
 /// where a partly working configuration beats none.
 pub fn register_each(registrar: &mut dyn Registrar, hotkeys: &[Hotkey], lang: Lang) -> (Active, Vec<String>) {
@@ -156,13 +248,30 @@ mod tests {
 
     /// Records what is registered; refuses the shortcuts it is told to.
     #[derive(Default)]
-    struct Fake {
+    struct Fake<'a> {
         table: Vec<(usize, Shortcut)>,
         taken: Vec<Shortcut>,
+        /// The bindings being changed through this registrar, if any. The
+        /// real registrar waits for the main thread on every call; if the
+        /// main thread could be waiting for the bindings' state at that
+        /// moment, the app would freeze. So the state must be free.
+        watched: Option<&'a Bindings>,
     }
 
-    impl Registrar for Fake {
+    impl Fake<'_> {
+        fn check_state_is_free(&self) {
+            if let Some(bindings) = self.watched {
+                assert!(
+                    bindings.state.try_lock().is_ok(),
+                    "the registrar was called while the bindings' state was locked"
+                );
+            }
+        }
+    }
+
+    impl Registrar for Fake<'_> {
         fn register(&mut self, index: usize, shortcut: &Shortcut) -> Result<(), String> {
+            self.check_state_is_free();
             if self.taken.contains(shortcut) || self.table.iter().any(|(_, s)| s == shortcut) {
                 return Err("in use".into());
             }
@@ -171,6 +280,7 @@ mod tests {
         }
 
         fn unregister(&mut self, shortcut: &Shortcut) {
+            self.check_state_is_free();
             self.table.retain(|(_, s)| s != shortcut);
         }
     }
@@ -292,5 +402,63 @@ mod tests {
         assert_eq!(active, [(0, shortcut("Control+Alt+I")), (3, shortcut("Control+Alt+K"))]);
         assert_eq!(problems.len(), 2);
         assert!(problems[0].contains("Control+Alt+J"));
+    }
+
+    #[test]
+    fn bindings_pause_and_resume_for_recording() {
+        let bindings = Bindings::default();
+        let mut fake = Fake {
+            watched: Some(&bindings),
+            ..Fake::default()
+        };
+        let (i, j) = (shortcut("Control+Alt+I"), shortcut("Control+Alt+J"));
+        bindings.replace(&mut fake, &[i, j]).unwrap();
+        assert_eq!(fake.table.len(), 2);
+
+        assert!(bindings.set_recording(&mut fake, true));
+        assert!(fake.table.is_empty());
+        // Asking again changes nothing, as when a window closes twice over.
+        assert!(!bindings.set_recording(&mut fake, true));
+        assert!(bindings.set_recording(&mut fake, false));
+        assert_eq!(fake.table, [(0, i), (1, j)]);
+        assert!(!bindings.set_recording(&mut fake, false));
+    }
+
+    #[test]
+    fn saving_while_recording_registers_the_new_set_and_ends_recording() {
+        let bindings = Bindings::default();
+        let mut fake = Fake {
+            watched: Some(&bindings),
+            ..Fake::default()
+        };
+        let (i, k) = (shortcut("Control+Alt+I"), shortcut("Control+Alt+K"));
+        bindings.replace(&mut fake, &[i]).unwrap();
+        bindings.set_recording(&mut fake, true);
+
+        bindings.replace(&mut fake, &[k]).unwrap();
+        assert_eq!(fake.table, [(0, k)]);
+        assert_eq!(bindings.active(), [(0, k)]);
+        // Recording is over: resuming has nothing left to do.
+        assert!(!bindings.set_recording(&mut fake, false));
+    }
+
+    #[test]
+    fn a_refused_save_while_recording_brings_the_old_set_back() {
+        let bindings = Bindings::default();
+        let mut fake = Fake {
+            watched: Some(&bindings),
+            ..Fake::default()
+        };
+        let (i, x) = (shortcut("Control+Alt+I"), shortcut("Control+Alt+X"));
+        bindings.replace(&mut fake, &[i]).unwrap();
+        bindings.set_recording(&mut fake, true);
+        fake.taken.push(x);
+
+        assert_eq!(
+            bindings.replace(&mut fake, &[x]).unwrap_err(),
+            [(0, "in use".to_string())]
+        );
+        assert_eq!(fake.table, [(0, i)]);
+        assert_eq!(bindings.active(), [(0, i)]);
     }
 }

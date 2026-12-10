@@ -46,6 +46,9 @@ const TEXT = {
     unsaved: "Unsaved changes",
     notSaved: "Not saved. Fix the marked hotkeys.",
     badInputs: "Not saved. {name}: every input needs a name and its own number from 0 to 255.",
+    savedThenEdited: "Saved, but you have made changes since. Click Save again to keep them.",
+    ambiguous: "cannot be told apart from an identical display",
+    offlineInputs: "Not connected. Its inputs can be edited when it is.",
     resetDone: "Default hotkeys restored. Click Save to apply.",
     failed: "Could not reach the app: {e}",
     empty: "No hotkeys yet. Add one to switch inputs from the keyboard.",
@@ -88,6 +91,9 @@ const TEXT = {
     unsaved: "有未保存的修改",
     notSaved: "未保存，请修改标出的快捷键。",
     badInputs: "未保存。{name}：每个输入源都要有名称，编号必须是 0 到 255 且互不相同。",
+    savedThenEdited: "已保存，但之后你又做了修改。再点一次“保存”才会保留它们。",
+    ambiguous: "与另一台相同的显示器无法区分",
+    offlineInputs: "未连接。连接后可以编辑它的输入源。",
     resetDone: "已恢复默认快捷键，点击“保存”生效。",
     failed: "无法连接应用：{e}",
     empty: "还没有快捷键。添加一条，就能用键盘切换输入源。",
@@ -133,7 +139,15 @@ const state = {
   errors: new Map(),
   recording: null,
   dirty: false,
+  // Counts edits, so that a save can tell whether the page moved on while
+  // it was under way.
+  version: 0,
+  saving: false,
+  // The app reported new display information while a field was being typed in.
+  refreshWaiting: false,
 };
+
+const logic = window.SettingsLogic;
 
 const rows = document.getElementById("rows");
 const status = document.getElementById("status");
@@ -188,9 +202,11 @@ function normalized(shortcut) {
 
 function displayName(id) {
   const found = state.available.find((d) => d.id === id);
-  return found ? found.name : `${id} (${t("notConnected")})`;
+  if (!found) return `${id} (${t("notConnected")})`;
+  return found.connected ? found.name : `${found.name} (${t("notConnected")})`;
 }
 
+/** Ids of the ticked displays, connected or not. */
 function controlledIds() {
   return state.available.map((d) => d.id).filter((id) => state.controlled.has(id));
 }
@@ -226,6 +242,7 @@ function setStatus(text, kind = "") {
 
 function changed() {
   state.dirty = true;
+  state.version += 1;
   setStatus(t("unsaved"));
 }
 
@@ -246,7 +263,9 @@ function renderAvailable() {
     const label = document.createElement("label");
     const box = document.createElement("input");
     box.type = "checkbox";
-    box.checked = state.controlled.has(display.id);
+    box.checked = state.controlled.has(display.id) && !display.ambiguous;
+    // Two identical displays that cannot be told apart are never controlled.
+    box.disabled = display.ambiguous;
     box.addEventListener("change", () => {
       if (box.checked) state.controlled.add(display.id);
       else state.controlled.delete(display.id);
@@ -257,6 +276,13 @@ function renderAvailable() {
     id.className = "hint id";
     id.textContent = display.id;
     label.append(box, document.createTextNode(` ${display.name} `), id);
+    const note = display.ambiguous ? t("ambiguous") : display.connected ? "" : t("notConnected");
+    if (note) {
+      const tag = document.createElement("span");
+      tag.className = "hint tag";
+      tag.textContent = ` ${note}`;
+      label.append(tag);
+    }
     item.append(label);
     list.append(item);
   }
@@ -282,14 +308,18 @@ function buildInputList(id) {
   const table = card.querySelector("table");
   const actions = card.querySelector(".actions");
   if (!list || (!list.custom && list.reported.length === 0)) {
-    // Ticked just now, or still being read: nothing to edit yet.
-    card.querySelector(".pending").hidden = false;
+    // Ticked just now, still being read, or not connected: nothing to edit yet.
+    const display = state.available.find((d) => d.id === id);
+    const pending = card.querySelector(".pending");
+    if (display && !display.connected) pending.textContent = t("offlineInputs");
+    pending.hidden = false;
     table.hidden = true;
     actions.hidden = true;
     return card;
   }
   card.querySelector(".custom-note").hidden = !list.custom;
-  card.querySelector(".restore").hidden = !list.custom;
+  // Nothing to go back to while the display is not there to report its own list.
+  card.querySelector(".restore").hidden = !list.custom || list.reported.length === 0;
   const edited = () => {
     list.custom = true;
     changed();
@@ -475,6 +505,7 @@ function stopRecording() {
   recording.button.classList.remove("recording");
   recording.button.textContent = recording.previous;
   invoke("set_recording", { recording: false });
+  if (state.refreshWaiting) setTimeout(() => window.__modelChanged(), 0);
 }
 
 window.addEventListener(
@@ -525,51 +556,47 @@ document.getElementById("reset").addEventListener("click", () => {
   state.hotkeys = structuredClone(state.defaults);
   state.errors.clear();
   state.dirty = true;
+  state.version += 1;
   render();
   setStatus(t("resetDone"));
 });
 
 document.getElementById("save").addEventListener("click", async () => {
+  if (state.saving) return;
   stopRecording();
-  const controlled = controlledIds();
-  const displays = {};
-  for (const id of controlled) {
-    const list = state.lists.get(id);
-    if (!list || !list.custom) continue;
-    const numbers = list.inputs.map((input) => input.value);
-    const valid =
-      list.inputs.length > 0 &&
-      list.inputs.every((input) => input.value !== null && input.name.trim() !== "") &&
-      new Set(numbers).size === numbers.length;
-    if (!valid) {
-      setStatus(t("badInputs", { name: displayName(id) }), "bad");
-      return;
-    }
-    displays[id] = list.inputs;
+  const built = logic.buildSavePayload(state);
+  if (built.invalid) {
+    setStatus(t("badInputs", { name: displayName(built.invalid) }), "bad");
+    return;
   }
-  // A hotkey bound to a display that was just unticked falls back to all.
-  for (const hotkey of state.hotkeys) {
-    if (hotkey.display && !controlled.includes(hotkey.display)) hotkey.display = null;
-  }
+  // Edits made while the request is under way are not part of it.
+  const sent = state.version;
+  const save = document.getElementById("save");
+  state.saving = true;
+  save.disabled = true;
   try {
-    const outcome = await invoke("save_settings", { hotkeys: state.hotkeys, controlled, displays });
-    state.errors = new Map(outcome.errors.map((error) => [error.index, error.message]));
-    render();
-    if (outcome.saved && !outcome.message) {
-      state.dirty = false;
-      setStatus(t("saved"), "good");
-      // The app now reads any newly ticked display; fetch what it learns.
-      // This asks the app for its state, it does not make it read a display.
-      for (const delay of [400, 2500, 5000, 9000]) {
-        setTimeout(() => {
-          if (!state.dirty && !state.recording) load(true);
-        }, delay);
-      }
-    } else {
+    const outcome = await invoke("save_settings", built.payload);
+    const covered = logic.saveCoversPage(sent, state.version);
+    if (!outcome.saved) {
+      state.errors = new Map(outcome.errors.map((error) => [error.index, error.message]));
+      renderHotkeys();
       setStatus(outcome.message || t("notSaved"), "bad");
+    } else if (covered) {
+      state.errors.clear();
+      state.dirty = false;
+      // Take the app's view of what was saved. Anything it learns later
+      // about the displays arrives through `__modelChanged`.
+      await load(true);
+      setStatus(t("saved"), "good");
+    } else {
+      state.errors.clear();
+      setStatus(t("savedThenEdited"));
     }
   } catch (error) {
     setStatus(t("failed", { e: String(error) }), "bad");
+  } finally {
+    state.saving = false;
+    save.disabled = false;
   }
 });
 
@@ -590,17 +617,7 @@ async function load(quiet = false) {
   try {
     // Only the first load makes the app look at the displays again.
     const view = await invoke("get_settings", { refresh: !quiet });
-    state.lang = view.lang;
-    state.platform = view.platform;
-    state.hotkeys = view.hotkeys;
-    state.defaults = view.defaults;
-    state.available = view.available.map((d) => ({ id: d.id, name: d.name }));
-    state.controlled = new Set(view.available.filter((d) => d.controlled).map((d) => d.id));
-    state.needsChoice = view.needs_choice;
-    state.lists = new Map(
-      view.displays.map((d) => [d.id, { inputs: d.inputs, reported: d.reported, custom: d.custom }]),
-    );
-    state.commonInputs = view.common_inputs;
+    logic.applyView(state, view);
     autostart.checked = view.autostart;
     document.documentElement.lang = view.lang === "zh" ? "zh-Hans" : "en";
     applyText(document);
@@ -609,5 +626,38 @@ async function load(quiet = false) {
     if (!quiet) setStatus(t("failed", { e: String(error) }), "bad");
   }
 }
+
+/** Whether the user is in the middle of typing into a field. */
+function typing() {
+  const active = document.activeElement;
+  return Boolean(active && active.tagName === "INPUT" && (active.type === "text" || active.type === "number"));
+}
+
+// The app calls this when displays come or go, or when a display's inputs
+// have been read. Without unsaved changes the page simply follows the app.
+// With them, only the display information is taken and every edit stays.
+// Redrawing would take the cursor out of a field, so that waits.
+window.__modelChanged = async () => {
+  if (state.recording || state.saving || typing()) {
+    state.refreshWaiting = true;
+    return;
+  }
+  state.refreshWaiting = false;
+  try {
+    const view = await invoke("get_settings", { refresh: false });
+    if (state.dirty) logic.mergeDevices(state, view);
+    else logic.applyView(state, view);
+    render();
+  } catch (error) {
+    // The next change will bring the page up to date.
+  }
+};
+
+document.addEventListener("focusout", () => {
+  // Let the field's own change handler run first.
+  setTimeout(() => {
+    if (state.refreshWaiting) window.__modelChanged();
+  }, 0);
+});
 
 load();

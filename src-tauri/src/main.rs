@@ -122,6 +122,9 @@ fn main() {
             if let Some(value) = std::env::var_os("DISPLAYSWITCH_OPEN_SETTINGS") {
                 let seconds = value.to_str().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
                 std::thread::spawn(move || {
+                    if std::env::var_os("DISPLAYSWITCH_SELF_TEST").is_some_and(|mode| mode == "stress") {
+                        return settings::stress_test(&handle, 30);
+                    }
                     settings::open(&handle);
                     if let Some(mode) = std::env::var_os("DISPLAYSWITCH_SELF_TEST") {
                         std::thread::sleep(std::time::Duration::from_secs(3));

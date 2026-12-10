@@ -41,6 +41,8 @@ extern "C" {
     fn IOIteratorNext(iterator: IoObject) -> IoObject;
     fn IOObjectRelease(object: IoObject) -> i32;
     fn IORegistryEntryGetRegistryEntryID(entry: IoObject, id: *mut u64) -> i32;
+    // `path` must hold 512 bytes (io_string_t).
+    fn IORegistryEntryGetPath(entry: IoObject, plane: *const c_char, path: *mut c_char) -> i32;
     fn IORegistryEntryCreateCFProperty(
         entry: IoObject,
         key: CFTypeRef,
@@ -153,7 +155,7 @@ impl MacBackend {
         unsafe { IOObjectRelease(iterator) };
 
         let mut infos: Vec<DisplayInfo> = found.iter().map(|(info, ..)| info.clone()).collect();
-        edid::disambiguate(&mut infos);
+        edid::finalize(&mut infos);
         for ((info, ..), unique) in found.iter_mut().zip(infos) {
             *info = unique;
         }
@@ -179,7 +181,10 @@ impl MacBackend {
             let _guard = hold(&bus);
             service.read(EDID_CHIP, 0, &mut block, "read EDID").ok()?;
         }
-        let info = edid::parse(&block)?;
+        let mut info = edid::parse(&block)?;
+        // The proxy's place in the registry names the port it serves, and
+        // is the same after a reboot; its entry id is not.
+        info.location = registry_path(proxy);
         Some((info, service, bus))
     }
 }
@@ -190,11 +195,13 @@ impl DdcBackend for MacBackend {
     }
 
     fn open(&self, id: &DisplayId) -> Result<Box<dyn DdcChannel>, Error> {
-        self.scan()?
+        let found = self
+            .scan()?
             .into_iter()
-            .find(|(info, ..)| &info.id == id)
-            .map(|(_, service, bus)| Box::new(MacChannel { service, bus }) as Box<dyn DdcChannel>)
-            .ok_or_else(|| Error::DisplayNotFound(id.clone()))
+            .map(|(info, service, bus)| (info, (service, bus)))
+            .collect();
+        let (service, bus) = crate::backend::pick(found, id)?;
+        Ok(Box::new(MacChannel { service, bus }))
     }
 }
 
@@ -266,6 +273,12 @@ impl MacChannel {
             .read(DDC_CHIP, DDC_HOST, &mut reply, "read capabilities reply")?;
         ddcci::parse_capabilities_reply(&reply, offset).map(<[u8]>::to_vec)
     }
+}
+
+fn registry_path(entry: IoObject) -> Option<String> {
+    let mut path = [0 as c_char; 512];
+    let kr = unsafe { IORegistryEntryGetPath(entry, c"IOService".as_ptr(), path.as_mut_ptr()) };
+    (kr == 0).then(|| unsafe { CStr::from_ptr(path.as_ptr()) }.to_string_lossy().into_owned())
 }
 
 fn string_property(entry: IoObject, key: &CStr) -> Option<String> {

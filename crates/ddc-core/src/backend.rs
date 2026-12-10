@@ -25,6 +25,36 @@ pub struct DisplayInfo {
     pub manufacturer: String,
     pub product_code: u16,
     pub serial_number: u32,
+    /// Where the display is plugged in, in the platform's own terms; stays
+    /// the same across reboots as long as the cabling does. `None` when the
+    /// platform cannot say.
+    pub location: Option<String>,
+    /// A second id this display also answers to: its EDID identity plus its
+    /// location. It becomes the display's id when another display with the
+    /// same EDID identity appears, so a config that uses it keeps meaning
+    /// this very display.
+    pub alias: Option<DisplayId>,
+    /// Another display has the same EDID identity and the two cannot be
+    /// told apart. Such a display must not be controlled: a command meant
+    /// for one could reach the other.
+    pub ambiguous: bool,
+}
+
+/// Picks the display that answers to `id` out of a scan, refusing one that
+/// is ambiguous. For backends' `open`.
+pub fn pick<T>(found: Vec<(DisplayInfo, T)>, id: &DisplayId) -> Result<T, Error> {
+    match found.into_iter().find(|(info, _)| info.answers_to(id)) {
+        Some((info, _)) if info.ambiguous => Err(Error::AmbiguousDisplay(info.id)),
+        Some((_, channel)) => Ok(channel),
+        None => Err(Error::DisplayNotFound(id.clone())),
+    }
+}
+
+impl DisplayInfo {
+    /// Whether `id` names this display, by its id or its alias.
+    pub fn answers_to(&self, id: &DisplayId) -> bool {
+        &self.id == id || self.alias.as_ref() == Some(id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +74,9 @@ pub struct VcpValue {
 pub trait DdcBackend: Send + Sync + 'static {
     fn enumerate(&self) -> Result<Vec<DisplayInfo>, Error>;
 
-    /// Opens the DDC channel of one display. The channel is used from the
-    /// thread that opened it and is never shared.
+    /// Opens the DDC channel of the display that answers to `id`. The channel
+    /// is used from the thread that opened it and is never shared. An
+    /// ambiguous display is refused with [`Error::AmbiguousDisplay`].
     fn open(&self, id: &DisplayId) -> Result<Box<dyn DdcChannel>, Error>;
 
     /// Free-form lines describing what the platform reports about its

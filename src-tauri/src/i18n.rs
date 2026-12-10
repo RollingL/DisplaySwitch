@@ -88,6 +88,15 @@ impl Lang {
         )
     }
 
+    pub fn ambiguous_displays(self, display: &str) -> String {
+        match self {
+            Lang::En => format!(
+                "Two {display} displays cannot be told apart, so neither is controlled. Try other ports or cables."
+            ),
+            Lang::Zh => format!("有两台 {display} 无法区分，因此都不会被控制。可以试试换接口或换线。"),
+        }
+    }
+
     pub fn not_in_cycle(self, display: &str, input: &str) -> String {
         match self {
             Lang::En => {

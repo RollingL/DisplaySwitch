@@ -90,11 +90,20 @@ pub enum Event {
 pub struct MenuModel {
     /// The controlled displays.
     pub displays: Vec<DisplayMenu>,
-    /// Every display that answers over DDC, controlled or not: id and name.
-    pub available: Vec<(DisplayId, String)>,
+    /// Every display that answers over DDC, controlled or not.
+    pub available: Vec<Available>,
     /// There are several displays and the user has not picked any yet.
     pub needs_choice: bool,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Available {
+    pub id: DisplayId,
+    pub name: String,
+    /// It has an identical twin it cannot be told apart from, so it cannot
+    /// be controlled.
+    pub ambiguous: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,9 +360,24 @@ impl Controller {
             .collect();
         MenuModel {
             displays,
-            available: self.available.iter().map(|d| (d.id.clone(), d.name.clone())).collect(),
+            available: self
+                .available
+                .iter()
+                .map(|d| Available {
+                    id: d.id.clone(),
+                    name: d.name.clone(),
+                    ambiguous: d.ambiguous,
+                })
+                .collect(),
             needs_choice: self.needs_choice,
-            error: self.list_error.clone().or_else(|| self.action_error.clone()),
+            error: self
+                .list_error
+                .clone()
+                .or_else(|| self.action_error.clone())
+                .or_else(|| {
+                    let twin = self.available.iter().find(|d| d.ambiguous)?;
+                    Some(self.lang.ambiguous_displays(&twin.name))
+                }),
         }
     }
 
@@ -428,7 +452,18 @@ impl Controller {
             }
         };
         self.list_error = None;
-        let ids: Vec<String> = listed.iter().map(|d| d.id.0.clone()).collect();
+        let mut listed = listed;
+        for info in &mut listed {
+            // A display the config knows by its location-qualified id keeps
+            // that id while it is the only one of its kind plugged in.
+            if let Some(alias) = info.alias.clone() {
+                if !self.config.mentions(&info.id.0) && self.config.mentions(&alias.0) {
+                    info.id = alias;
+                }
+            }
+        }
+        // Displays that cannot be told apart are never candidates.
+        let ids: Vec<String> = listed.iter().filter(|d| !d.ambiguous).map(|d| d.id.0.clone()).collect();
         let (controlled, needs_choice) = self.config.controlled_among(&ids);
         self.needs_choice = needs_choice;
         self.available = listed.clone();

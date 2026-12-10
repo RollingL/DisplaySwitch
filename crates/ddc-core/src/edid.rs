@@ -33,6 +33,9 @@ pub fn parse(edid: &[u8]) -> Option<DisplayInfo> {
         manufacturer,
         product_code,
         serial_number,
+        location: None,
+        alias: None,
+        ambiguous: false,
     })
 }
 
@@ -50,17 +53,49 @@ fn descriptor_text(edid: &[u8], tag: u8) -> Option<String> {
         })
 }
 
-/// Makes ids unique when two displays report the same EDID identity (identical
-/// models with no serial number) by numbering the repeats.
-pub fn disambiguate(displays: &mut [DisplayInfo]) {
-    for i in 1..displays.len() {
-        let base = displays[i].id.clone();
-        let earlier = displays[..i]
-            .iter()
-            .filter(|d| d.id == base || d.id.0.starts_with(&format!("{base}#")))
-            .count();
-        if earlier > 0 {
-            displays[i].id = DisplayId(format!("{base}#{}", earlier + 1));
+fn fnv1a(text: &str) -> u32 {
+    text.bytes()
+        .fold(0x811C_9DC5, |hash, byte| (hash ^ byte as u32).wrapping_mul(0x0100_0193))
+}
+
+/// Settles the ids of a freshly enumerated list, whose ids are so far plain
+/// EDID identities and may repeat (two monitors of one model that report the
+/// same serial number, or none).
+///
+/// * A display with a location gets an alias, `IDENTITY@LOCATION-HASH`.
+/// * Displays sharing an identity take their aliases as ids. The id then
+///   follows the cable: unplugging one does not hand its id to the other,
+///   as numbering them in enumeration order would.
+/// * If displays sharing an identity cannot be told apart by location, they
+///   are numbered and marked ambiguous, to be left alone.
+pub fn finalize(displays: &mut [DisplayInfo]) {
+    for display in displays.iter_mut() {
+        display.alias = display
+            .location
+            .as_ref()
+            .map(|location| DisplayId(format!("{}@{:08X}", display.id, fnv1a(location))));
+        display.ambiguous = false;
+    }
+    // Decide from the list as it was found; ids are rewritten as we go.
+    let identities: Vec<DisplayId> = displays.iter().map(|d| d.id.clone()).collect();
+    let aliases: Vec<Option<DisplayId>> = displays.iter().map(|d| d.alias.clone()).collect();
+    for (index, identity) in identities.iter().enumerate() {
+        let twins: Vec<usize> = (0..identities.len()).filter(|i| &identities[*i] == identity).collect();
+        if twins.len() < 2 {
+            continue;
+        }
+        let distinct = twins.iter().all(|i| aliases[*i].is_some())
+            && twins
+                .iter()
+                .all(|i| twins.iter().all(|j| i == j || aliases[*i] != aliases[*j]));
+        let display = &mut displays[index];
+        match display.alias.take().filter(|_| distinct) {
+            Some(alias) => display.id = alias,
+            None => {
+                let nth = twins.iter().position(|i| *i == index).unwrap_or(0) + 1;
+                display.id = DisplayId(format!("{identity}#{nth}"));
+                display.ambiguous = true;
+            }
         }
     }
 }
@@ -113,21 +148,62 @@ mod tests {
         assert!(parse(&sample("X", 1)[..100]).is_none());
     }
 
+    fn at(serial: u32, location: Option<&str>) -> DisplayInfo {
+        let mut info = parse(&sample("X", serial)).unwrap();
+        info.location = location.map(str::to_string);
+        info
+    }
+
+    fn ids(list: &[DisplayInfo]) -> Vec<&str> {
+        list.iter().map(|d| d.id.0.as_str()).collect()
+    }
+
     #[test]
-    fn numbers_identical_displays() {
-        let one = parse(&sample("X", 0)).unwrap();
-        let other = parse(&sample("X", 7)).unwrap();
-        let mut list = vec![one.clone(), other, one.clone(), one];
-        disambiguate(&mut list);
-        let ids: Vec<&str> = list.iter().map(|d| d.id.0.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "DEL-427A-00000000",
-                "DEL-427A-00000007",
-                "DEL-427A-00000000#2",
-                "DEL-427A-00000000#3"
-            ]
-        );
+    fn a_lone_display_keeps_its_identity_and_gains_an_alias() {
+        let mut list = vec![at(7, Some("port-a")), at(8, None)];
+        finalize(&mut list);
+        assert_eq!(ids(&list), ["DEL-427A-00000007", "DEL-427A-00000008"]);
+        let alias = list[0].alias.clone().unwrap();
+        assert!(alias.0.starts_with("DEL-427A-00000007@"), "{alias}");
+        assert!(list[0].answers_to(&alias) && list[0].answers_to(&list[0].id.clone()));
+        assert_eq!(list[1].alias, None);
+        assert!(!list[0].ambiguous && !list[1].ambiguous);
+    }
+
+    #[test]
+    fn twins_are_told_apart_by_where_they_are_plugged_in() {
+        let mut both = vec![at(0, Some("port-a")), at(0, Some("port-b")), at(7, Some("port-c"))];
+        finalize(&mut both);
+        assert!(both.iter().all(|d| !d.ambiguous));
+        assert_ne!(both[0].id, both[1].id);
+        assert_eq!(both[2].id.0, "DEL-427A-00000007");
+        let (a, b) = (both[0].id.clone(), both[1].id.clone());
+
+        // The order they are found in does not matter.
+        let mut swapped = vec![at(0, Some("port-b")), at(0, Some("port-a"))];
+        finalize(&mut swapped);
+        assert_eq!((&swapped[0].id, &swapped[1].id), (&b, &a));
+
+        // With one unplugged, the other is still known by its own id, and
+        // does not answer to the id of the one that left.
+        let mut alone = vec![at(0, Some("port-b"))];
+        finalize(&mut alone);
+        assert!(alone[0].answers_to(&b));
+        assert!(!alone[0].answers_to(&a));
+    }
+
+    #[test]
+    fn twins_that_cannot_be_told_apart_are_marked() {
+        for locations in [[None, None], [Some("same"), Some("same")], [Some("port-a"), None]] {
+            let mut list = vec![at(0, locations[0]), at(0, locations[1]), at(7, None)];
+            finalize(&mut list);
+            assert_eq!(
+                ids(&list),
+                ["DEL-427A-00000000#1", "DEL-427A-00000000#2", "DEL-427A-00000007"],
+                "{locations:?}"
+            );
+            assert!(list[0].ambiguous && list[1].ambiguous && !list[2].ambiguous);
+            assert!(list[0].alias.is_none() && list[1].alias.is_none());
+        }
     }
 }

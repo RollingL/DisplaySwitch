@@ -9,6 +9,9 @@ pub enum Error {
     /// The backend exists but this part of it is not written yet.
     NotImplemented(&'static str),
     DisplayNotFound(DisplayId),
+    /// Another display has the same identity and the two cannot be told
+    /// apart, so neither is touched.
+    AmbiguousDisplay(DisplayId),
     /// The transport refused the operation. `code` is the platform's raw error code.
     Io {
         op: &'static str,
@@ -39,6 +42,7 @@ impl fmt::Display for Error {
             Error::UnsupportedPlatform => write!(f, "DDC/CI is not supported on this platform"),
             Error::NotImplemented(what) => write!(f, "not implemented: {what}"),
             Error::DisplayNotFound(id) => write!(f, "display {id} not found"),
+            Error::AmbiguousDisplay(id) => write!(f, "display {id} cannot be told apart from an identical one"),
             Error::Io { op, code } => write!(f, "{op} failed (code {code:#x})"),
             Error::InvalidReply(why) => write!(f, "invalid DDC reply: {why}"),
             Error::UnsupportedVcp(code) => write!(f, "display does not support VCP {code:#04x}"),

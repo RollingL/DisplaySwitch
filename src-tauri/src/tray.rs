@@ -80,6 +80,7 @@ impl Ui for TrayUi {
     fn render(&self, model: &MenuModel) {
         // Kept for the settings page, which offers these displays and inputs.
         *self.2.lock().unwrap_or_else(|p| p.into_inner()) = model.clone();
+        crate::settings::notify_model_changed(&self.0);
         let (app, lang, model) = (self.0.clone(), self.1, model.clone());
         let _ = self.0.run_on_main_thread(move || {
             if let Err(e) = apply(&app, lang, &model) {

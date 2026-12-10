@@ -195,7 +195,8 @@ fn scan(mut notes: Option<&mut Vec<String>>) -> Result<Vec<Found>, Error> {
             let description = wide_to_string(&description);
             let monitor = Physical(handle);
 
-            let edid = interfaces.get(index).and_then(|interface| read_edid(interface));
+            let interface = interfaces.get(index);
+            let edid = interface.and_then(|interface| read_edid(interface));
             let parsed = edid.as_deref().and_then(edid::parse);
             note(format!(
                 "{adapter_text} #{index}: \"{description}\", EDID {}",
@@ -205,7 +206,7 @@ fn scan(mut notes: Option<&mut Vec<String>>) -> Result<Vec<Found>, Error> {
                     (None, None) => "not found in the registry".to_string(),
                 }
             ));
-            let info = parsed.unwrap_or_else(|| DisplayInfo {
+            let mut info = parsed.unwrap_or_else(|| DisplayInfo {
                 id: DisplayId(format!("WIN-{}-{index}", adapter_text.trim_start_matches(r"\\.\"))),
                 name: if description.is_empty() {
                     adapter_text.clone()
@@ -215,13 +216,19 @@ fn scan(mut notes: Option<&mut Vec<String>>) -> Result<Vec<Found>, Error> {
                 manufacturer: String::new(),
                 product_code: 0,
                 serial_number: 0,
+                location: None,
+                alias: None,
+                ambiguous: false,
             });
+            // The interface path names the connector, e.g.
+            // `...#5&3aff4e16&1&UID4357#{...}`, and survives reboots.
+            info.location = interface.cloned();
             found.push(Found { info, monitor });
         }
     }
 
     let mut infos: Vec<DisplayInfo> = found.iter().map(|f| f.info.clone()).collect();
-    edid::disambiguate(&mut infos);
+    edid::finalize(&mut infos);
     for (entry, unique) in found.iter_mut().zip(infos) {
         entry.info = unique;
     }
@@ -234,11 +241,11 @@ impl DdcBackend for WindowsBackend {
     }
 
     fn open(&self, id: &DisplayId) -> Result<Box<dyn DdcChannel>, Error> {
-        scan(None)?
+        let found = scan(None)?
             .into_iter()
-            .find(|found| &found.info.id == id)
-            .map(|found| Box::new(WinChannel(found.monitor)) as Box<dyn DdcChannel>)
-            .ok_or_else(|| Error::DisplayNotFound(id.clone()))
+            .map(|found| (found.info, found.monitor))
+            .collect();
+        Ok(Box::new(WinChannel(crate::backend::pick(found, id)?)))
     }
 
     fn diagnostics(&self) -> Vec<String> {

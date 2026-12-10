@@ -329,3 +329,11 @@ footer {
 .under {
   margin: 4px 0 0 22px;
 }
+
+.tag::before {
+  content: "· ";
+}
+
+button:disabled {
+  opacity: 0.55;
+}
