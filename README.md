@@ -256,3 +256,7 @@ Windows 上需要 Visual Studio 的 C++ 生成工具。仓库里的 GitHub Actio
 
 核心库在 macOS 上通过系统的 IOAVService 接口直接收发 DDC/CI 报文，在 Windows 上使用系统的显示器配置接口。
 同一台显示器的命令严格排队执行，带超时和有限次数的重试。
+
+## 许可证
+
+本项目以 MIT 许可证开源，全文见 [LICENSE](LICENSE)。

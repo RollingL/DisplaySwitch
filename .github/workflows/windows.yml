@@ -3,7 +3,8 @@ name: Windows build
 on:
   push:
     branches:
-      - claude/project-thread-jhzckh
+      - main
+      - "claude/**"
   workflow_dispatch:
 
 permissions:
