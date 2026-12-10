@@ -160,11 +160,10 @@ jobs:
           $out = 'dist\DisplaySwitch-windows-x64'
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item target\release\displayswitch.exe, target\release\displayswitch-probe.exe $out
-          Copy-Item packaging\windows\* $out
-          # The same checklist as .txt, which opens in Notepad on a double click.
-          Get-ChildItem packaging\windows\*.md | ForEach-Object {
-            Copy-Item $_.FullName (Join-Path $out ($_.BaseName + '.txt'))
-          }
+          Copy-Item packaging\windows\*.bat $out
+          # The manual, also as .txt, which opens in Notepad on a double click.
+          Copy-Item README.md $out
+          Copy-Item README.md (Join-Path $out 'README.txt')
           Get-ChildItem $out | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4
