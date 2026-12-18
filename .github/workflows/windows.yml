@@ -124,7 +124,15 @@ jobs:
           $app = Start-Process target\release\displayswitch.exe -PassThru
           Start-Sleep -Seconds 5
           Get-Process displayswitch, msedgewebview2 -ErrorAction SilentlyContinue | Format-Table Name, Id, WorkingSet64
-          Start-Sleep -Seconds 10
+          # The window closes eleven seconds after it opens, and a cold
+          # WebView2 can take several seconds to open it, so wait for the
+          # log line instead of a fixed time.
+          foreach ($second in 1..60) {
+            Start-Sleep -Seconds 1
+            if ((Test-Path settings-ci-log.txt) -and (Select-String -Path settings-ci-log.txt -SimpleMatch 'settings: window closed' -Quiet)) { break }
+            if ($app.HasExited) { break }
+          }
+          Start-Sleep -Seconds 2
           Get-Process displayswitch, msedgewebview2 -ErrorAction SilentlyContinue | Format-Table Name, Id, WorkingSet64
           $alive = -not $app.HasExited
           Get-Process displayswitch -ErrorAction SilentlyContinue | Stop-Process -Force
