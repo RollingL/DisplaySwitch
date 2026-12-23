@@ -234,7 +234,8 @@ node --test ui/tests/settings-logic.test.js
 
 ```
 # macOS：生成 target/release/bundle/macos/DisplaySwitch.app
-cargo tauri build --bundles app
+# 脚本会把程序里记录的个人文件夹路径换成通用路径，对外发布的包用它来构建
+packaging/macos/build.sh
 
 # Windows：生成 target\release\displayswitch.exe 和 displayswitch-probe.exe
 cargo build --release -p displayswitch -p displayswitch-probe
